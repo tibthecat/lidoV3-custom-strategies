@@ -1,4 +1,3 @@
-// src/factories/AaveStrategyFactory.sol
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
@@ -9,20 +8,27 @@ import {StrategyCallForwarder} from "src/strategy/StrategyCallForwarder.sol";
 contract AaveStrategyFactory is IStrategyFactory {
     bytes32 public immutable STRATEGY_ID = keccak256("strategy.aave.v1");
 
-    address public immutable WSTETH;
     address public immutable AAVE_POOL;
+    address public immutable A_TOKEN;
     address public immutable STRATEGY_CALL_FORWARDER_IMPLEMENTATION;
 
-    constructor(address wsteth_, address aavePool_) {
-        WSTETH = wsteth_;
+    constructor(address aavePool_, address aToken_) {
         AAVE_POOL = aavePool_;
+        A_TOKEN = aToken_;
         STRATEGY_CALL_FORWARDER_IMPLEMENTATION = address(new StrategyCallForwarder());
     }
 
     /// @inheritdoc IStrategyFactory
-    function deploy(address pool, bytes calldata) external returns (address) {
+    function deploy(address pool, bytes calldata deployBytes) external returns (address) {
         return address(
-            new AaveStrategy(STRATEGY_ID, STRATEGY_CALL_FORWARDER_IMPLEMENTATION, pool, WSTETH, AAVE_POOL)
+            new AaveStrategy(
+                STRATEGY_ID,
+                STRATEGY_CALL_FORWARDER_IMPLEMENTATION,
+                pool,
+                AAVE_POOL,
+                A_TOKEN,
+                abi.decode(deployBytes, (bool))
+            )
         );
     }
 }

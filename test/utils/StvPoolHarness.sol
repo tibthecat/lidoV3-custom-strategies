@@ -10,6 +10,7 @@ import {StvPool} from "src/StvPool.sol";
 import {WithdrawalQueue} from "src/WithdrawalQueue.sol";
 import {GGVStrategyFactory} from "src/factories/GGVStrategyFactory.sol";
 import {MellowStrategyFactory} from "src/factories/MellowStrategyFactory.sol";
+import {AaveStrategyFactory} from "src/factories/AaveStrategyFactory.sol";
 import {IDashboard} from "src/interfaces/core/IDashboard.sol";
 import {ILido} from "src/interfaces/core/ILido.sol";
 import {IStakingVault} from "src/interfaces/core/IStakingVault.sol";
@@ -51,7 +52,8 @@ contract StvPoolHarness is Test {
     enum StrategyKind {
         NONE,
         GGV,
-        MELLOW
+        MELLOW,
+        AAVE
     }
 
     struct DeploymentConfig {
@@ -163,6 +165,11 @@ contract StvPoolHarness is Test {
                 strategyFactoryAddress =
                     address(new MellowStrategyFactory(vault, syncDepositQueue, asyncDepositQueue, asyncRedeemQueue));
             }
+        } else if (config.strategyKind == StrategyKind.AAVE) {
+            (address aavePool, address aToken, bool allowListEnabled) =
+                abi.decode(config.deployParams, (address, address, bool));
+            strategyDeployBytes = abi.encode(allowListEnabled);
+            strategyFactoryAddress = address(new AaveStrategyFactory(aavePool, aToken));
         }
         // StrategyKind.NONE: strategyFactoryAddress remains address(0)
 
