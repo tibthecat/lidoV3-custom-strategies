@@ -10,11 +10,7 @@ import {IStrategyCallForwarder} from "src/interfaces/IStrategyCallForwarder.sol"
 import {FeaturePausable} from "src/utils/FeaturePausable.sol";
 import {IStrategy} from "src/interfaces/IStrategy.sol";
 import {IWstETH} from "src/interfaces/core/IWstETH.sol";
-
-interface IAavePool {
-    function supply(address asset, uint256 amount, address onBehalfOf, uint16 referralCode) external;
-    function withdraw(address asset, uint256 amount, address to) external returns (uint256);
-}
+import {IAavePool} from "src/interfaces/aave/IAavePool.sol";
 
 /**
  * @title AaveStrategy

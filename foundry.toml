@@ -49,3 +49,9 @@ ignore = [
 [profile.lint]
 lint_on_build = true
 exclude_lints = ["mixed-case-variable", "mixed-case-function", "pascal-case-struct", "unsafe-cheatcode"]
+
+# Selected by `FOUNDRY_PROFILE=test` (used by `just test-unit` and CI). Inherits every key from
+# [profile.default] (Foundry merges non-default profiles over default), so it just mirrors default.
+# It must exist explicitly: modern Foundry errors on an undefined profile, whereas older Foundry
+# silently fell back to default.
+[profile.test]

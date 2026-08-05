@@ -3,14 +3,16 @@ pragma solidity 0.8.30;
 
 import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
 import {StvStrategyPoolHarness} from "test/utils/StvStrategyPoolHarness.sol";
 
-import {StvStETHPool} from "../../../src/StvStETHPool.sol";
-import {WithdrawalQueue} from "../../../src/WithdrawalQueue.sol";
-import {IStrategy} from "../../../src/interfaces/IStrategy.sol";
-import {AaveStrategy} from "../../../src/strategy/AaveStrategy.sol";
+import {StvStETHPool} from "../../src/StvStETHPool.sol";
+import {WithdrawalQueue} from "../../src/WithdrawalQueue.sol";
+import {IStrategy} from "../../src/interfaces/IStrategy.sol";
+import {AaveStrategy} from "../../src/strategy/AaveStrategy.sol";
 
-import {AllowList} from "../../../src/AllowList.sol";
+import {AllowList} from "../../src/AllowList.sol";
 
 /**
  * @title AaveIntegrationTest
@@ -69,15 +71,13 @@ contract AaveIntegrationTest is StvStrategyPoolHarness {
 
         withdrawalQueue = pool.WITHDRAWAL_QUEUE();
 
-        // AaveStrategy starts with SUPPLY_FEATURE paused (see constructor). Since
-        // emergencyCommittee is address(0) in this harness, initialize() never grants
-        // SUPPLY_PAUSE_ROLE to anyone, so we grant both pause/resume roles to NODE_OPERATOR
-        // via the timelock, then unpause so the supply tests below can run.
+        // SUPPLY_FEATURE is unpaused by default on the strategy proxy: the constructor's
+        // _pauseFeature(SUPPLY_FEATURE) runs on the implementation, not the proxy, and
+        // initialize() does not pause it (same as the GGV/Mellow strategies, whose tests likewise
+        // supply without any resume). So supply works out of the box — no resume needed. We grant
+        // SUPPLY_PAUSE_ROLE to NODE_OPERATOR only so testRevertSupplyWhilePaused can pause it.
+        // (emergencyCommittee is address(0) in this harness, so initialize() grants no role itself.)
         _grantStrategyRoleViaTimelock(aaveStrategy.SUPPLY_PAUSE_ROLE(), NODE_OPERATOR);
-        _grantStrategyRoleViaTimelock(aaveStrategy.SUPPLY_RESUME_ROLE(), NODE_OPERATOR);
-
-        vm.prank(NODE_OPERATOR);
-        aaveStrategy.resumeSupply();
     }
 
     function testRevertIfUserIsNotAllowlisted() public {
@@ -151,9 +151,22 @@ contract AaveIntegrationTest is StvStrategyPoolHarness {
         uint256 mintedStethShares = aaveStrategy.mintedStethSharesOf(USER1);
         uint256 stvBalance = aaveStrategy.stvOf(USER1);
 
+        // Burning wstETH clears most of the minted stETH-share debt, but wstETH->stETH->shares
+        // round-tripping leaves a dust residual (typically ~1 wei). Withdrawing 100% of the
+        // position's stv while any minted debt remains would violate StvStETHPool's
+        // collateralization invariant (InsufficientReservedBalance), so pass that residual as the
+        // rebalance amount — same pattern as MellowIntegrationTest's exit.
+        uint256 wstethToBurn = Math.min(mintedStethShares, wstethBalance);
+        uint256 stETHAmount = steth.getPooledEthByShares(wstethToBurn);
+        uint256 sharesAfterUnwrapping = steth.getSharesByPooledEth(stETHAmount);
+        uint256 stethSharesToRebalance = 0;
+        if (mintedStethShares > sharesAfterUnwrapping) {
+            stethSharesToRebalance = mintedStethShares - sharesAfterUnwrapping;
+        }
+
         vm.startPrank(USER1);
-        aaveStrategy.burnWsteth(wstethBalance);
-        aaveStrategy.requestWithdrawalFromPool(USER1, stvBalance, 0);
+        aaveStrategy.burnWsteth(wstethToBurn);
+        aaveStrategy.requestWithdrawalFromPool(USER1, stvBalance, stethSharesToRebalance);
         vm.stopPrank();
 
         assertLt(aaveStrategy.mintedStethSharesOf(USER1), mintedStethShares, "minted debt should be reduced by burn");

@@ -205,6 +205,31 @@ just -E .env.hoodi.local test-integration "stv-pool.test.sol"
 - `DEPLOYER` - Deployer address (for deployments)
 - `PRIVATE_KEY` - Private key (for deployments)
 
+> **Fork tests require a modern Foundry.** Integration tests fork a live network (e.g. Hoodi,
+> which runs Pectra). An outdated `forge`/`anvil` mis-executes that state and produces
+> spurious reverts (`NotActivated`, empty-data reverts on Lido's Aragon proxies) that are not real
+> chain conditions. Use a current Foundry (`foundryup`); CI already does. On Windows, a stale
+> global toolchain is a common culprit — run under WSL with an up-to-date Foundry instead.
+
+#### Running the Aave strategy against a Hoodi fork
+
+`test/integration/aave-mock.test.sol` exercises `AaveStrategy` against a mock Aave pool (no real
+Aave deployment exists on Hoodi), so it runs on any fork given only a Lido locator. Two ways:
+
+```bash
+# Via just (matches CI; needs an env file with a real Hoodi RPC_URL + CORE_LOCATOR_ADDRESS)
+just -E .env.hoodi test-integration "aave-mock.test.sol"
+
+# Or a self-contained forge command (no env file needed)
+CORE_LOCATOR_ADDRESS=0xe2EF9536DAAAEBFf5b1c130957AB3E80056b06D8 \
+  forge test --match-path 'test/integration/aave-mock.test.sol' \
+  --fork-url https://hoodi.drpc.org -vv
+```
+
+Prefer `just` for the normal, env-configured workflow; use the plain `forge` command for a quick
+ad-hoc run. (`test/integration/aave.test.sol` is the mainnet counterpart — it needs the *real* Aave
+v3 pool and only runs against a mainnet fork.)
+
 ## Output Artifacts
 
 - `deployments/pool-factory-latest.json` - Factory and sub-factory addresses
