@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+import {AllowList} from "src/AllowList.sol";
+import {StvStETHPool} from "src/StvStETHPool.sol";
+import {WithdrawalQueue} from "src/WithdrawalQueue.sol";
+
+import {IStrategy} from "src/interfaces/IStrategy.sol";
+import {IStrategyCallForwarder} from "src/interfaces/IStrategyCallForwarder.sol";
+import {ISwapAdapter} from "src/interfaces/ISwapAdapter.sol";
+import {IWETH} from "src/interfaces/IWETH.sol";
+import {IAaveFlashLoanSimpleReceiver} from "src/interfaces/aave/IAaveFlashLoanSimpleReceiver.sol";
+import {IAavePool} from "src/interfaces/aave/IAavePool.sol";
+import {IAaveVariableDebtToken} from "src/interfaces/aave/IAaveVariableDebtToken.sol";
+import {IWstETH} from "src/interfaces/core/IWstETH.sol";
+
+import {StrategyCallForwarderRegistry} from "src/strategy/StrategyCallForwarderRegistry.sol";
+import {FeaturePausable} from "src/utils/FeaturePausable.sol";
+
+/**
+ * @title AaveLeverageStrategy
+ * @notice Phase 3 of the Aave integration: builds on AaveStrategy's supply-only mechanics
+ * (Phase 2) by optionally opening a leveraged loop on top of the user's base wstETH collateral.
+ * Building leverage flash-borrows WETH, unwraps it to native ETH, stakes it via the pool's own
+ * depositETH()/mintWsteth() (the same native issuance path the base position already uses), and
+ * supplies the newly minted wstETH as additional Aave collateral before borrowing WETH against
+ * the enlarged position to repay the flash loan. Unwinding runs the reverse: flash-borrow WETH to
+ * repay debt, withdraw collateral, and — because there is no synchronous "unstake" primitive —
+ * swap part of that collateral back to WETH via a pluggable ISwapAdapter to close the flash loan.
+ *
+ * @dev Deliberate design choices worth flagging for reviewers:
+ *
+ * 0. BUILD MINTS NATIVELY; ONLY UNWIND SWAPS. An earlier draft of this strategy swapped
+ *    flash-borrowed WETH for wstETH on the open market on both legs. That was wrong for the build
+ *    leg: buying wstETH on a DEX sources it from whatever's for sale, contributing nothing to the
+ *    node operator's actual stake — defeating the point of routing TVL through this vault — while
+ *    also paying an avoidable DEX fee/slippage and depending on external liquidity depth that has
+ *    nothing to do with Aave or Lido. Minting via depositETH()/mintWsteth() is free of both
+ *    problems and reuses exactly the primitives AaveStrategy's plain supply() already relies on.
+ *    The unwind leg cannot use the same trick: converting wstETH back to spendable ETH requires
+ *    Lido's real (asynchronous, unbonding-delayed) withdrawal queue, which cannot complete inside
+ *    a single flash-loan transaction. A market swap is therefore the only way to obtain WETH
+ *    atomically when unwinding — this is inherent to leveraged liquid-staking positions in
+ *    general, not a shortcut specific to this contract.
+ *
+ * 1. NO ON-CHAIN PRICE ORACLE. The exact flash-borrow amount and how much wstETH to mint against
+ *    the new stake (build), or how much collateral to swap back to WETH (unwind), are supplied by
+ *    the caller (typically a keeper or front-end with a live view of price and the pool's minting
+ *    capacity), not derived on-chain from any price feed this contract trusts. This mirrors the
+ *    Phase 2 decision to pass the aToken address in explicitly rather than decode it from Aave's
+ *    ReserveData on-chain: avoiding an on-chain price dependency avoids coupling correctness to a
+ *    specific oracle's availability/manipulability. The contract's on-chain safety nets are the
+ *    pool's own minting-capacity check (build), the swap adapter's slippage floor (unwind), and a
+ *    post-condition health-factor check after every state-changing leverage operation. Callers
+ *    that get their off-chain numbers wrong will see the transaction revert, not a silently bad
+ *    position.
+ *
+ * 2. SINGLE-TRANSACTION FLASHLOAN LEVERAGE, NOT ITERATIVE LOOPING. "Leveraged loop" describes the
+ *    strategy category; the mechanism here reaches a target exposure in one flash-loan round
+ *    trip rather than repeated supply/borrow/swap/supply transactions. This is both cheaper and
+ *    avoids leaving the position in a series of intermediate, individually-suboptimal states if a
+ *    later loop iteration were to fail or be front-run.
+ *
+ * 3. A SHARED FLASH-LOAN RECEIVER, NOT A PER-USER ONE. Aave calls back into whichever address
+ *    initiated flashLoanSimple, and StrategyCallForwarder (the per-user proxy used everywhere
+ *    else in this codebase for custody) has no executeOperation implementation and is not
+ *    upgraded to have one — it stays a generic, minimal forwarder. This strategy contract itself
+ *    is therefore the flash-loan receiver, and it borrows WETH `onBehalfOf` the user's forwarder
+ *    via Aave's credit-delegation mechanism: the forwarder must have called
+ *    `DEBT_WETH.approveDelegation(strategy, ...)` once (done lazily, on first leveraged supply)
+ *    before the strategy can open debt in the forwarder's name. Repaying debt and supplying
+ *    collateral on someone else's behalf needs no such delegation in Aave v3 — only borrowing
+ *    does — so the unwind path does not need it.
+ *
+ * 4. HEALTH FACTOR IS THE ONLY RISK GATE IN THIS PHASE. There is no separate leverage-multiple
+ *    cap, no automated deleveraging/liquidation-protection bot, and no interest-rate-mode
+ *    handling beyond variable-rate borrowing. Liquidation risk from wstETH/ETH depeg or an Aave
+ *    liquidity crunch on the WETH side is real and is *not* mitigated beyond the
+ *    `MIN_HEALTH_FACTOR_WAD` constructor parameter; whoever operates this in production is
+ *    expected to run their own health-factor monitoring and proactive-deleverage keeper.
+ */
+contract AaveLeverageStrategy is
+    IStrategy,
+    IAaveFlashLoanSimpleReceiver,
+    AllowList,
+    FeaturePausable,
+    StrategyCallForwarderRegistry
+{
+    using SafeERC20 for IERC20;
+
+    // ================================================================================
+    // CONSTANTS / ROLES
+    // ================================================================================
+
+    bytes32 public constant SUPPLY_FEATURE = keccak256("SUPPLY_FEATURE");
+    bytes32 public constant SUPPLY_PAUSE_ROLE = keccak256("SUPPLY_PAUSE_ROLE");
+    bytes32 public constant SUPPLY_RESUME_ROLE = keccak256("SUPPLY_RESUME_ROLE");
+
+    uint16 internal constant AAVE_REFERRAL_CODE = 0;
+    uint256 internal constant VARIABLE_RATE_MODE = 2;
+    uint256 internal constant BPS_DENOMINATOR = 10_000;
+
+    /// @dev Flash-loan operation discriminators, packed as the first word of `executeOperation`'s params.
+    uint8 internal constant OP_BUILD = 1;
+    uint8 internal constant OP_UNWIND = 2;
+
+    // ================================================================================
+    // IMMUTABLES
+    // ================================================================================
+
+    address public immutable POOL;
+    IWstETH public immutable WSTETH;
+
+    IAavePool public immutable AAVE_POOL;
+    IERC20 public immutable A_WSTETH;
+    IERC20 public immutable WETH;
+    IAaveVariableDebtToken public immutable DEBT_WETH;
+    ISwapAdapter public immutable SWAP_ADAPTER;
+
+    /// @dev 1e18-scaled floor. Every leverage-changing call reverts if it would leave the
+    /// forwarder's Aave health factor below this after the fact. Must be set with real margin
+    /// above Aave's own liquidation threshold (1e18) to absorb price movement between the
+    /// off-chain quote a caller used and this transaction's execution.
+    uint256 public immutable MIN_HEALTH_FACTOR_WAD;
+
+    // ================================================================================
+    // STORAGE
+    // ================================================================================
+
+    struct ExitRequest {
+        address user;
+        uint256 wsteth;
+        bool finalized;
+    }
+
+    /// @custom:storage-location erc7201:pool.storage.AaveLeverageStrategy
+    struct AaveLeverageStrategyStorage {
+        mapping(bytes32 requestId => ExitRequest request) exitRequests;
+        mapping(address user => uint256 nonce) exitNonce;
+        bool reentrancyLocked;
+    }
+
+    // keccak256(abi.encode(uint256(keccak256("pool.storage.AaveLeverageStrategy")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant AAVE_LEVERAGE_STRATEGY_STORAGE_LOCATION =
+        0x4f2a1c6d8e0b3a5c7f9d1e3b5a7c9e0f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e00;
+
+    function _getStorage() internal pure returns (AaveLeverageStrategyStorage storage $) {
+        assembly {
+            $.slot := AAVE_LEVERAGE_STRATEGY_STORAGE_LOCATION
+        }
+    }
+
+    // ================================================================================
+    // ERRORS
+    // ================================================================================
+
+    error ZeroArgument(string name);
+    error ExitRequestNotFound(bytes32 requestId);
+    error NotExitRequestOwner(bytes32 requestId, address caller);
+    error ExitRequestAlreadyFinalized(bytes32 requestId);
+    error UnsafeHealthFactor(uint256 healthFactor, uint256 minHealthFactor);
+    error UnauthorizedFlashLoanCallback(address caller, address initiator);
+    error UnknownFlashLoanOperation(uint8 op);
+    error CollateralExceedsWithdrawAmount(uint256 wstethToSwapForRepay, uint256 collateralToWithdraw);
+    error Reentrant();
+    error UnexpectedETH(address sender);
+
+    // ================================================================================
+    // EVENTS
+    // ================================================================================
+
+    event LeverageBuilt(address indexed user, uint256 flashBorrowWeth, uint256 wstethMinted);
+    event LeverageUnwound(address indexed user, uint256 flashBorrowWeth, uint256 collateralWithdrawn);
+
+    // ================================================================================
+    // MODIFIERS
+    // ================================================================================
+
+    modifier nonReentrant() {
+        AaveLeverageStrategyStorage storage $ = _getStorage();
+        if ($.reentrancyLocked) revert Reentrant();
+        $.reentrancyLocked = true;
+        _;
+        $.reentrancyLocked = false;
+    }
+
+    // ================================================================================
+    // CONSTRUCTOR / INITIALIZER
+    // ================================================================================
+
+    struct AaveLeverageConfig {
+        bytes32 strategyId;
+        address strategyCallForwarderImpl;
+        address pool;
+        IAavePool aavePool;
+        address aToken;
+        address weth;
+        address debtWeth;
+        ISwapAdapter swapAdapter;
+        bool allowListEnabled;
+        uint256 minHealthFactorWad;
+    }
+
+    constructor(AaveLeverageConfig memory cfg)
+        StrategyCallForwarderRegistry(cfg.strategyId, cfg.strategyCallForwarderImpl)
+        AllowList(cfg.allowListEnabled)
+    {
+        if (address(cfg.aavePool) == address(0)) revert ZeroArgument("aavePool");
+        if (cfg.aToken == address(0)) revert ZeroArgument("aToken");
+        if (cfg.weth == address(0)) revert ZeroArgument("weth");
+        if (cfg.debtWeth == address(0)) revert ZeroArgument("debtWeth");
+        if (address(cfg.swapAdapter) == address(0)) revert ZeroArgument("swapAdapter");
+        if (cfg.minHealthFactorWad <= 1e18) revert ZeroArgument("minHealthFactorWad");
+
+        POOL = cfg.pool;
+        WSTETH = IWstETH(address(StvStETHPool(payable(cfg.pool)).WSTETH()));
+
+        AAVE_POOL = cfg.aavePool;
+        A_WSTETH = IERC20(cfg.aToken);
+        WETH = IERC20(cfg.weth);
+        DEBT_WETH = IAaveVariableDebtToken(cfg.debtWeth);
+        SWAP_ADAPTER = cfg.swapAdapter;
+        MIN_HEALTH_FACTOR_WAD = cfg.minHealthFactorWad;
+
+        _pauseFeature(SUPPLY_FEATURE);
+
+        _disableInitializers();
+    }
+
+    function initialize(address admin_, address supplyPauser_) external initializer {
+        if (admin_ == address(0)) revert ZeroArgument("_admin");
+
+        _grantRole(DEFAULT_ADMIN_ROLE, admin_);
+        if (address(0) != supplyPauser_) {
+            _grantRole(SUPPLY_PAUSE_ROLE, supplyPauser_);
+        }
+
+        _initializeAllowList(admin_);
+        __AccessControlEnumerable_init();
+    }
+
+    /// @dev Only ever expected to receive ETH from IWETH.withdraw() while unwrapping the
+    /// flash-borrowed WETH inside _executeBuild. Guarded so stray ETH sent directly to this
+    /// contract doesn't get stuck with no recovery path.
+    receive() external payable {
+        if (msg.sender != address(WETH)) revert UnexpectedETH(msg.sender);
+    }
+
+    // =================================================================================
+    // PAUSE / RESUME
+    // =================================================================================
+
+    function pauseSupply() external onlyRole(SUPPLY_PAUSE_ROLE) {
+        _pauseFeature(SUPPLY_FEATURE);
+    }
+
+    function resumeSupply() external onlyRole(SUPPLY_RESUME_ROLE) {
+        _resumeFeature(SUPPLY_FEATURE);
+    }
+
+    // =================================================================================
+    // SUPPLY (build base collateral, optionally loop into extra leverage)
+    // =================================================================================
+
+    /**
+     * @notice Mints `assets` of wstETH and supplies it into Aave as base collateral, exactly like
+     * AaveStrategy. If `params` is non-empty, additionally builds a leveraged loop on top: decode
+     * as (uint256 flashBorrowWeth, uint256 wstethToMint) and flash-borrow `flashBorrowWeth` WETH,
+     * unwrap it to native ETH, stake it via the Pool's depositETH(), mint `wstethToMint` of wstETH
+     * against that new stake via mintWsteth() (reverts if it exceeds the Pool's minting-capacity
+     * cap for the forwarder), supply the minted wstETH as extra Aave collateral, then borrow
+     * enough WETH on the forwarder's behalf to repay the flash loan plus its premium.
+     * @param referral Referral address forwarded to the Pool's ETH deposit.
+     * @param assets Amount of wstETH to mint via the Pool and supply into Aave as base collateral.
+     * @param params Empty for supply-only (Phase 2 behavior); otherwise
+     * abi.encode(uint256 flashBorrowWeth, uint256 wstethToMint) to also build leverage.
+     * @return stv Amount of stv minted if ETH was supplied (0 if msg.value == 0).
+     */
+    function supply(address referral, uint256 assets, bytes calldata params)
+        external
+        payable
+        nonReentrant
+        returns (uint256 stv)
+    {
+        if (msg.value == 0 && assets == 0 && params.length == 0) {
+            revert ZeroArgument("msg.value, assets and params");
+        }
+        _checkFeatureNotPaused(SUPPLY_FEATURE);
+        address msgSender = _msgSender();
+        if (ALLOW_LIST_ENABLED && !isAllowListed(msgSender)) {
+            revert NotAllowListed(msgSender);
+        }
+
+        IStrategyCallForwarder callForwarder = _getOrCreateCallForwarder(msgSender);
+
+        if (msg.value > 0) {
+            stv = StvStETHPool(payable(POOL)).depositETH{value: msg.value}(address(callForwarder), referral);
+        }
+
+        if (assets != 0) {
+            callForwarder.doCall(POOL, abi.encodeWithSelector(StvStETHPool.mintWsteth.selector, assets));
+            callForwarder.doCall(
+                address(WSTETH), abi.encodeWithSelector(WSTETH.approve.selector, address(AAVE_POOL), assets)
+            );
+            callForwarder.doCall(
+                address(AAVE_POOL),
+                abi.encodeWithSelector(
+                    IAavePool.supply.selector, address(WSTETH), assets, address(callForwarder), AAVE_REFERRAL_CODE
+                )
+            );
+        }
+
+        if (params.length != 0) {
+            (uint256 flashBorrowWeth, uint256 wstethToMint) = abi.decode(params, (uint256, uint256));
+            if (flashBorrowWeth != 0) {
+                _ensureBorrowDelegation(callForwarder);
+
+                AAVE_POOL.flashLoanSimple(
+                    address(this),
+                    address(WETH),
+                    flashBorrowWeth,
+                    abi.encode(OP_BUILD, address(callForwarder), referral, wstethToMint),
+                    AAVE_REFERRAL_CODE
+                );
+
+                _checkHealthFactor(address(callForwarder));
+                emit LeverageBuilt(msgSender, flashBorrowWeth, wstethToMint);
+            }
+        }
+
+        emit StrategySupplied(msgSender, referral, msg.value, stv, assets, params);
+    }
+
+    /// @dev Grants this strategy unlimited credit delegation from the forwarder if not already
+    /// granted. One-time per forwarder; idempotent to call. Delegation lives on the debt token,
+    /// not on this contract, so it survives across supply() calls.
+    function _ensureBorrowDelegation(IStrategyCallForwarder callForwarder) internal {
+        uint256 existing = DEBT_WETH.borrowAllowance(address(callForwarder), address(this));
+        if (existing < type(uint256).max) {
+            callForwarder.doCall(
+                address(DEBT_WETH),
+                abi.encodeWithSelector(DEBT_WETH.approveDelegation.selector, address(this), type(uint256).max)
+            );
+        }
+    }
+
+    // =================================================================================
+    // FLASH LOAN CALLBACK
+    // =================================================================================
+
+    /// @inheritdoc IAaveFlashLoanSimpleReceiver
+    function executeOperation(address asset, uint256 amount, uint256 premium, address initiator, bytes calldata params)
+        external
+        returns (bool)
+    {
+        if (msg.sender != address(AAVE_POOL) || initiator != address(this)) {
+            revert UnauthorizedFlashLoanCallback(msg.sender, initiator);
+        }
+
+        uint8 op = abi.decode(params[:32], (uint8));
+        uint256 owed = amount + premium;
+
+        if (op == OP_BUILD) {
+            (, address forwarder, address referral, uint256 wstethToMint) =
+                abi.decode(params, (uint8, address, address, uint256));
+            _executeBuild(asset, amount, owed, forwarder, referral, wstethToMint);
+        } else if (op == OP_UNWIND) {
+            (, address forwarder, uint256 wstethToWithdraw, uint256 wstethToSwapForRepay, uint256 minWethOutFromSwap) =
+                abi.decode(params, (uint8, address, uint256, uint256, uint256));
+            _executeUnwind(asset, amount, owed, forwarder, wstethToWithdraw, wstethToSwapForRepay, minWethOutFromSwap);
+        } else {
+            revert UnknownFlashLoanOperation(op);
+        }
+
+        WETH.approve(address(AAVE_POOL), owed);
+        return true;
+    }
+
+    /**
+     * @dev Native staking path — no swap. Unwraps the flash-borrowed WETH to ETH, stakes it via
+     * the Pool's own depositETH() (crediting stv to the forwarder, same as a plain supply() ETH
+     * deposit), mints `wstethToMint` of wstETH against that new stake via mintWsteth() — which the
+     * Pool itself reverts if it exceeds the forwarder's remaining minting capacity, so an
+     * over-ambitious `wstethToMint` fails safely rather than under-collateralizing the vault —
+     * then supplies the minted wstETH into Aave and borrows WETH on the forwarder's behalf to
+     * repay the flash loan.
+     */
+    function _executeBuild(
+        address asset,
+        uint256 amount,
+        uint256 owed,
+        address forwarder,
+        address referral,
+        uint256 wstethToMint
+    ) internal {
+        IWETH(asset).withdraw(amount);
+        StvStETHPool(payable(POOL)).depositETH{value: amount}(forwarder, referral);
+
+        IStrategyCallForwarder callForwarder = IStrategyCallForwarder(forwarder);
+        callForwarder.doCall(POOL, abi.encodeWithSelector(StvStETHPool.mintWsteth.selector, wstethToMint));
+        callForwarder.doCall(
+            address(WSTETH), abi.encodeWithSelector(WSTETH.approve.selector, address(AAVE_POOL), wstethToMint)
+        );
+        callForwarder.doCall(
+            address(AAVE_POOL),
+            abi.encodeWithSelector(
+                IAavePool.supply.selector, address(WSTETH), wstethToMint, forwarder, AAVE_REFERRAL_CODE
+            )
+        );
+
+        // Debt is opened in the forwarder's name; the borrowed WETH lands here (the caller of
+        // borrow()) so it can be used to repay the flash loan below.
+        AAVE_POOL.borrow(asset, owed, VARIABLE_RATE_MODE, AAVE_REFERRAL_CODE, forwarder);
+    }
+
+    /**
+     * @dev The wstETH collateral being unwound was already pulled from the forwarder's aWSTETH
+     * balance into this contract (via transferFrom) before the flash loan was initiated — see
+     * requestExitByWsteth. This contract therefore holds `wstethToWithdraw` of *aWSTETH*, not raw
+     * wstETH, when this callback runs; it must explicitly redeem that aWSTETH back to raw wstETH
+     * via AAVE_POOL.withdraw() (this contract is both the aToken holder and the withdrawal
+     * recipient) before it has anything to swap. Debt is repaid first so the withdrawal doesn't
+     * transiently look under-collateralized against still-outstanding debt.
+     */
+    function _executeUnwind(
+        address, /* asset */
+        uint256 amount,
+        uint256 owed,
+        address forwarder,
+        uint256 wstethToWithdraw,
+        uint256 wstethToSwapForRepay,
+        uint256 minWethOutFromSwap
+    ) internal {
+        WETH.approve(address(AAVE_POOL), amount);
+        AAVE_POOL.repay(address(WETH), amount, VARIABLE_RATE_MODE, forwarder);
+
+        AAVE_POOL.withdraw(address(WSTETH), wstethToWithdraw, address(this));
+
+        WSTETH.approve(address(SWAP_ADAPTER), wstethToSwapForRepay);
+        SWAP_ADAPTER.swapExactInput(
+            address(WSTETH), address(WETH), wstethToSwapForRepay, minWethOutFromSwap, address(this)
+        );
+
+        owed; // used by caller after this returns; kept as a parameter for symmetry with _executeBuild
+    }
+
+    // =================================================================================
+    // EXIT
+    // =================================================================================
+
+    /**
+     * @notice Withdraws collateral from Aave back to the user's forwarder. If the forwarder has
+     * no outstanding debt, or `params` is empty, this behaves exactly like AaveStrategy's plain
+     * synchronous withdraw. Otherwise `params` must decode as
+     * (uint256 flashBorrowWethForRepay, uint256 wstethToSwapForRepay, uint256 minWethOutFromSwap):
+     * flash-borrows `flashBorrowWethForRepay` WETH, repays that much of the forwarder's debt,
+     * withdraws `_wsteth` of collateral, swaps `wstethToSwapForRepay` of it back to WETH to close
+     * the flash loan, and sends the remainder to the forwarder. The caller (a keeper/front-end
+     * with a live price) is responsible for choosing amounts that leave the position healthy —
+     * see the contract-level NatSpec on why there is no on-chain price oracle backing this.
+     * @param _wsteth Amount of wstETH collateral to withdraw from Aave.
+     * @param _params Empty for a plain withdraw; otherwise the deleverage parameters above.
+     * @return requestId Locally-generated request id.
+     */
+    function requestExitByWsteth(uint256 _wsteth, bytes calldata _params)
+        external
+        nonReentrant
+        returns (bytes32 requestId)
+    {
+        if (_wsteth == 0) revert ZeroArgument("_wsteth");
+
+        address msgSender = _msgSender();
+        IStrategyCallForwarder callForwarder = _getOrCreateCallForwarder(msgSender);
+        address forwarder = address(callForwarder);
+
+        uint256 flashBorrowWethForRepay;
+        if (_params.length != 0) {
+            uint256 wstethToSwapForRepay;
+            uint256 minWethOutFromSwap;
+            (flashBorrowWethForRepay, wstethToSwapForRepay, minWethOutFromSwap) =
+                abi.decode(_params, (uint256, uint256, uint256));
+
+            if (flashBorrowWethForRepay != 0) {
+                if (wstethToSwapForRepay > _wsteth) {
+                    revert CollateralExceedsWithdrawAmount(wstethToSwapForRepay, _wsteth);
+                }
+
+                callForwarder.doCall(
+                    address(A_WSTETH), abi.encodeWithSelector(IERC20.approve.selector, address(this), _wsteth)
+                );
+                IERC20(address(A_WSTETH)).safeTransferFrom(forwarder, address(this), _wsteth);
+
+                AAVE_POOL.flashLoanSimple(
+                    address(this),
+                    address(WETH),
+                    flashBorrowWethForRepay,
+                    abi.encode(OP_UNWIND, forwarder, _wsteth, wstethToSwapForRepay, minWethOutFromSwap),
+                    AAVE_REFERRAL_CODE
+                );
+
+                uint256 leftover = WSTETH.balanceOf(address(this));
+                if (leftover != 0) {
+                    IERC20(address(WSTETH)).safeTransfer(forwarder, leftover);
+                }
+
+                _checkHealthFactor(forwarder);
+                emit LeverageUnwound(msgSender, flashBorrowWethForRepay, _wsteth);
+            }
+        }
+
+        if (flashBorrowWethForRepay == 0) {
+            callForwarder.doCall(
+                address(AAVE_POOL),
+                abi.encodeWithSelector(IAavePool.withdraw.selector, address(WSTETH), _wsteth, forwarder)
+            );
+        }
+
+        AaveLeverageStrategyStorage storage $ = _getStorage();
+        uint256 nonce = $.exitNonce[msgSender]++;
+        requestId = keccak256(abi.encode(msgSender, _wsteth, nonce, block.timestamp));
+        $.exitRequests[requestId] = ExitRequest({user: msgSender, wsteth: _wsteth, finalized: false});
+
+        emit StrategyExitRequested(msgSender, requestId, _wsteth, _params);
+    }
+
+    function finalizeRequestExit(bytes32 requestId) external {
+        AaveLeverageStrategyStorage storage $ = _getStorage();
+        ExitRequest storage request = $.exitRequests[requestId];
+
+        address msgSender = _msgSender();
+        if (request.user == address(0)) revert ExitRequestNotFound(requestId);
+        if (request.user != msgSender) revert NotExitRequestOwner(requestId, msgSender);
+        if (request.finalized) revert ExitRequestAlreadyFinalized(requestId);
+
+        request.finalized = true;
+
+        emit StrategyExitFinalized(msgSender, requestId, request.wsteth);
+    }
+
+    function burnWsteth(uint256 _wstethToBurn) external {
+        IStrategyCallForwarder callForwarder = _getOrCreateCallForwarder(_msgSender());
+        callForwarder.doCall(address(WSTETH), abi.encodeWithSelector(WSTETH.approve.selector, POOL, _wstethToBurn));
+        callForwarder.doCall(POOL, abi.encodeWithSelector(StvStETHPool.burnWsteth.selector, _wstethToBurn));
+    }
+
+    // =================================================================================
+    // REQUEST WITHDRAWAL FROM POOL
+    // =================================================================================
+
+    function requestWithdrawalFromPool(address _recipient, uint256 _stvToWithdraw, uint256 _stethSharesToRebalance)
+        external
+        returns (uint256 requestId)
+    {
+        IStrategyCallForwarder callForwarder = _getOrCreateCallForwarder(_msgSender());
+
+        bytes memory withdrawalData = callForwarder.doCall(
+            address(StvStETHPool(payable(POOL)).WITHDRAWAL_QUEUE()),
+            abi.encodeWithSelector(
+                WithdrawalQueue.requestWithdrawal.selector, _recipient, _stvToWithdraw, _stethSharesToRebalance
+            )
+        );
+        requestId = abi.decode(withdrawalData, (uint256));
+    }
+
+    // =================================================================================
+    // VIEWS
+    // =================================================================================
+
+    /// @notice Live gross aWstETH collateral balance of the user's forwarder (does not net out debt).
+    function wstethOf(address _user) external view returns (uint256) {
+        return A_WSTETH.balanceOf(address(getStrategyCallForwarderAddress(_user)));
+    }
+
+    /// @notice Live outstanding variable-rate WETH debt of the user's forwarder.
+    function debtWethOf(address _user) external view returns (uint256) {
+        return DEBT_WETH.balanceOf(address(getStrategyCallForwarderAddress(_user)));
+    }
+
+    /// @notice Current Aave health factor (1e18-scaled) of the user's forwarder. type(uint256).max
+    /// if the forwarder has no debt. This contract holds no price oracle of its own — callers
+    /// wanting net wstETH exposure (gross collateral minus debt, converted to wstETH terms) must
+    /// combine wstethOf/debtWethOf with a price they trust themselves.
+    function healthFactorOf(address _user) external view returns (uint256 healthFactor) {
+        (,,,,, healthFactor) = AAVE_POOL.getUserAccountData(address(getStrategyCallForwarderAddress(_user)));
+    }
+
+    function stvOf(address _user) external view returns (uint256 stv) {
+        stv = StvStETHPool(payable(POOL)).balanceOf(address(getStrategyCallForwarderAddress(_user)));
+    }
+
+    function mintedStethSharesOf(address _user) external view returns (uint256 mintedStethShares) {
+        mintedStethShares =
+            StvStETHPool(payable(POOL)).mintedStethSharesOf(address(getStrategyCallForwarderAddress(_user)));
+    }
+
+    function remainingMintingCapacitySharesOf(address _user, uint256 _ethToFund)
+        external
+        view
+        returns (uint256 stethShares)
+    {
+        stethShares = StvStETHPool(payable(POOL))
+            .remainingMintingCapacitySharesOf(address(getStrategyCallForwarderAddress(_user)), _ethToFund);
+    }
+
+    // =================================================================================
+    // RECOVERY HELPERS
+    // =================================================================================
+
+    function safeTransferERC20(address _token, address _recipient, uint256 _amount) external {
+        if (_token == address(0)) revert ZeroArgument("_token");
+        if (_recipient == address(0)) revert ZeroArgument("_recipient");
+        if (_amount == 0) revert ZeroArgument("_amount");
+
+        IStrategyCallForwarder callForwarder = _getOrCreateCallForwarder(_msgSender());
+        callForwarder.safeTransferERC20(_token, _recipient, _amount);
+    }
+
+    function safeTransferETH(address _recipient, uint256 _amount) external {
+        if (_recipient == address(0)) revert ZeroArgument("_recipient");
+        if (_amount == 0) revert ZeroArgument("_amount");
+
+        IStrategyCallForwarder callForwarder = _getOrCreateCallForwarder(_msgSender());
+        callForwarder.sendValue(payable(_recipient), _amount);
+    }
+
+    // =================================================================================
+    // INTERNAL
+    // =================================================================================
+
+    function _checkHealthFactor(address forwarder) internal view {
+        (,,,,, uint256 healthFactor) = AAVE_POOL.getUserAccountData(forwarder);
+        if (healthFactor < MIN_HEALTH_FACTOR_WAD) {
+            revert UnsafeHealthFactor(healthFactor, MIN_HEALTH_FACTOR_WAD);
+        }
+    }
+}
