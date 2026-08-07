@@ -1,5 +1,8 @@
 set dotenv-load := true
 set unstable := true
+# Recipes interpolate PRIVATE_KEY as literal text into the forge command; without this, `just`
+# echoes that full command line (private key included) to the terminal before running it.
+set quiet := true
 
 fusaka_tx_gas_limit := '16777216'
 
@@ -90,6 +93,45 @@ deploy-mellow-pool FACTORY_ADDRESS MELLOW_POOL_PARAMS_JSON:
   INTERMEDIATE_JSON="deployments/mellow-pool-intermediate-$(date +%s).json"
   just deploy-mellow-pool-start {{FACTORY_ADDRESS}} {{MELLOW_POOL_PARAMS_JSON}} "$INTERMEDIATE_JSON"
   just deploy-mellow-pool-finish {{FACTORY_ADDRESS}} "$INTERMEDIATE_JSON"
+
+deploy-aave-strategy-factory AAVE_POOL A_TOKEN:
+  AAVE_POOL={{AAVE_POOL}} \
+  A_TOKEN={{A_TOKEN}} \
+  forge script script/DeployAaveStrategyFactory.s.sol:DeployAaveStrategyFactory $(just _script-flags {{env('RPC_URL')}} {{env('DEPLOYER')}} {{env('PRIVATE_KEY')}}) --sig 'run()'
+
+deploy-aave-pool-start FACTORY_ADDRESS AAVE_POOL_PARAMS_JSON INTERMEDIATE_JSON:
+  DEPLOY_MODE=start \
+  INTERMEDIATE_JSON={{INTERMEDIATE_JSON}} \
+  AAVE_POOL_PARAMS_JSON={{AAVE_POOL_PARAMS_JSON}} \
+  FACTORY_ADDRESS={{FACTORY_ADDRESS}} \
+  forge script script/DeployAaveStrategy.s.sol:DeployAaveStrategy $(just _script-flags {{env('RPC_URL')}} {{env('DEPLOYER')}} {{env('PRIVATE_KEY')}}) --gas-estimate-multiplier 110 -v --sig 'run()'
+
+deploy-aave-pool-finish FACTORY_ADDRESS INTERMEDIATE_JSON:
+  DEPLOY_MODE=finish \
+  INTERMEDIATE_JSON={{INTERMEDIATE_JSON}} \
+  FACTORY_ADDRESS={{FACTORY_ADDRESS}} \
+  forge script script/DeployAaveStrategy.s.sol:DeployAaveStrategy $(just _script-flags {{env('RPC_URL')}} {{env('DEPLOYER')}} {{env('PRIVATE_KEY')}}) --gas-estimate-multiplier 110 -v --sig 'run()'
+
+deploy-aave-pool FACTORY_ADDRESS AAVE_POOL_PARAMS_JSON:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  INTERMEDIATE_JSON="deployments/aave-pool-intermediate-$(date +%s).json"
+  just deploy-aave-pool-start {{FACTORY_ADDRESS}} {{AAVE_POOL_PARAMS_JSON}} "$INTERMEDIATE_JSON"
+  just deploy-aave-pool-finish {{FACTORY_ADDRESS}} "$INTERMEDIATE_JSON"
+
+interact-aave-strategy ACTION *ARGS:
+  ACTION={{ACTION}} \
+  forge script script/InteractAaveStrategy.s.sol:InteractAaveStrategy --rpc-url {{env('RPC_URL')}} {{ARGS}} --sig 'run()'
+
+check-report-freshness *ARGS:
+  CORE_LOCATOR_ADDRESS={{env('CORE_LOCATOR_ADDRESS')}} \
+  forge script script/CheckReportFreshness.s.sol:CheckReportFreshness --rpc-url {{env('RPC_URL')}} {{ARGS}} --sig 'run()'
+
+update-vault-data VAULT REPORT_JSON_PATH *ARGS:
+  CORE_LOCATOR_ADDRESS={{env('CORE_LOCATOR_ADDRESS')}} \
+  VAULT={{VAULT}} \
+  REPORT_JSON_PATH={{REPORT_JSON_PATH}} \
+  forge script script/UpdateVaultData.s.sol:UpdateVaultData --rpc-url {{env('RPC_URL')}} {{ARGS}} --sig 'run()'
 
 publish-sources address contract_path constructor_args:
   forge verify-contract {{address}} {{contract_path}} \

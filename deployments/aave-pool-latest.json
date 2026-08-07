@@ -1,0 +1,50 @@
+{
+  "config": {
+    "aave": {
+      "allowListEnabled": false
+    },
+    "auxiliaryPoolConfig": {
+      "allowListEnabled": true,
+      "allowListManager": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+      "mintingEnabled": true,
+      "reserveRatioGapBP": 250
+    },
+    "commonPoolConfig": {
+      "emergencyCommittee": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+      "minWithdrawalDelayTime": 3600,
+      "name": "Staked ETH Aave Pool",
+      "symbol": "aSTV"
+    },
+    "connectDepositWei": 1000000000000000000,
+    "strategyFactory": "0xACEb187E2aEacEdf4216454a10dF5D6C7b4AA299",
+    "timelockConfig": {
+      "executor": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+      "minDelaySeconds": 60,
+      "proposer": "0x707FeE656754F62A9DE2f4a391D126cB25478311"
+    },
+    "vaultConfig": {
+      "confirmExpiry": 3600,
+      "nodeOperator": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+      "nodeOperatorFeeBP": 10,
+      "nodeOperatorManager": "0x707FeE656754F62A9DE2f4a391D126cB25478311"
+    }
+  },
+  "deployment": {
+    "dashboard": "0x37CE29222d2a9470245E9BC55148Bd0A33405D5A",
+    "distributor": "0x005C201A772BC0f71Ef53a19015D82E54931315b",
+    "pool": "0xe6F14ecf2A3e7149e192D2535E6b5A998600169D",
+    "strategy": "0x088f0Ea91E700d8f7B7Aeb2d032822357d565dC1",
+    "timelock": "0x7E4ef642ce716947857dfD15Cb004c896f012FFA",
+    "vault": "0x2398413956440e733348F520B6FFe6cAB4661dB8",
+    "withdrawalQueue": "0x2f0Dd891E47542Aa2732CA15F81C6c62De20a592"
+  },
+  "intermediate": {
+    "dashboard": "0x37CE29222d2a9470245E9BC55148Bd0A33405D5A",
+    "poolImpl": "0x110CbEf032f94ae81d03EA45A916E2cc5c733fB9",
+    "poolProxy": "0xe6F14ecf2A3e7149e192D2535E6b5A998600169D",
+    "timelock": "0x7E4ef642ce716947857dfD15Cb004c896f012FFA",
+    "withdrawalQueueProxy": "0x2f0Dd891E47542Aa2732CA15F81C6c62De20a592",
+    "wqImpl": "0x4764fBE34Dc431e56E31B1bc34F2F2aE8A4626Ca"
+  },
+  "network": "560048"
+}

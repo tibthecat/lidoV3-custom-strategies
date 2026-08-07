@@ -23,10 +23,17 @@ contract MockAavePool {
 
     constructor(address asset_) {
         ASSET = IERC20(asset_);
-        A_TOKEN = new MockAToken(address(this));
+        A_TOKEN = new MockAToken(address(this), "Mock Aave wstETH", "aWSTETH-mock");
     }
 
-    function supply(address asset, uint256 amount, address onBehalfOf, uint16 /* referralCode */ ) external {
+    function supply(
+        address asset,
+        uint256 amount,
+        address onBehalfOf,
+        uint16 /* referralCode */
+    )
+        external
+    {
         if (asset != address(ASSET)) revert UnsupportedAsset(asset);
         require(ASSET.transferFrom(msg.sender, address(this), amount), "MockAavePool: transferFrom failed");
         A_TOKEN.mint(onBehalfOf, amount);

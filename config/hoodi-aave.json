@@ -1,0 +1,30 @@
+{
+  "vaultConfig": {
+    "nodeOperator": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+    "nodeOperatorManager": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+    "nodeOperatorFeeBP": 10,
+    "confirmExpiry": 3600
+  },
+  "commonPoolConfig": {
+    "minWithdrawalDelayTime": 3600,
+    "name": "Staked ETH Aave Pool",
+    "symbol": "aSTV",
+    "emergencyCommittee": "0x707FeE656754F62A9DE2f4a391D126cB25478311"
+  },
+  "auxiliaryPoolConfig": {
+    "allowListEnabled": true,
+    "allowListManager": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+    "mintingEnabled": true,
+    "reserveRatioGapBP": 250
+  },
+  "timelockConfig": {
+    "minDelaySeconds": 60,
+    "proposer": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+    "executor": "0x707FeE656754F62A9DE2f4a391D126cB25478311"
+  },
+  "strategyFactory": "0xACEb187E2aEacEdf4216454a10dF5D6C7b4AA299",
+  "connectDepositWei": 1000000000000000000,
+  "aave": {
+    "allowListEnabled": false
+  }
+}
