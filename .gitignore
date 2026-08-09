@@ -13,9 +13,6 @@ lido-core/
 .wake/
 .zed/
 
-# LLM files
-**/CLAUDE.md
-
 # Ignores development broadcast logs
 !/broadcast
 /broadcast/*/31337/
@@ -23,9 +20,6 @@ lido-core/
 
 # Local deployments
 deployments/*-local.json
-
-# Docs
-docs/
 
 # Dotenv file
 .env
