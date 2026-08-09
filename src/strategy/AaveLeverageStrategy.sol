@@ -370,7 +370,7 @@ contract AaveLeverageStrategy is
         } else if (op == OP_UNWIND) {
             (, address forwarder, uint256 wstethToWithdraw, uint256 wstethToSwapForRepay, uint256 minWethOutFromSwap) =
                 abi.decode(params, (uint8, address, uint256, uint256, uint256));
-            _executeUnwind(asset, amount, owed, forwarder, wstethToWithdraw, wstethToSwapForRepay, minWethOutFromSwap);
+            _executeUnwind(amount, forwarder, wstethToWithdraw, wstethToSwapForRepay, minWethOutFromSwap);
         } else {
             revert UnknownFlashLoanOperation(op);
         }
@@ -417,18 +417,22 @@ contract AaveLeverageStrategy is
     }
 
     /**
-     * @dev The wstETH collateral being unwound was already pulled from the forwarder's aWSTETH
-     * balance into this contract (via transferFrom) before the flash loan was initiated — see
-     * requestExitByWsteth. This contract therefore holds `wstethToWithdraw` of *aWSTETH*, not raw
-     * wstETH, when this callback runs; it must explicitly redeem that aWSTETH back to raw wstETH
-     * via AAVE_POOL.withdraw() (this contract is both the aToken holder and the withdrawal
-     * recipient) before it has anything to swap. Debt is repaid first so the withdrawal doesn't
-     * transiently look under-collateralized against still-outstanding debt.
+     * @dev Order matters here, and it is the reason no aToken ever changes hands. Aave gates both
+     * aToken transfers (via Pool.finalizeTransfer) and withdrawals on the holder's health factor
+     * *after* the operation, so a leveraged forwarder cannot part with its collateral while its
+     * debt is still outstanding — any attempt to move the aWSTETH out ahead of the flash loan
+     * reverts on the real protocol. Repaying first inside this callback clears (or shrinks) that
+     * debt, which is what makes the collateral movable at all.
+     *
+     * Once the debt is repaid, the forwarder withdraws its *own* collateral: Aave's
+     * withdraw(asset, amount, to) burns aTokens from msg.sender — the forwarder, acting through
+     * doCall — and sends the underlying wstETH to `to`, this contract, which then has raw wstETH
+     * to swap. If the flash loan only covers part of the debt, Aave's own post-withdrawal health
+     * check bounds how much collateral can leave, so an over-ambitious `wstethToWithdraw` fails
+     * safely rather than leaving the position undercollateralized.
      */
     function _executeUnwind(
-        address, /* asset */
         uint256 amount,
-        uint256 owed,
         address forwarder,
         uint256 wstethToWithdraw,
         uint256 wstethToSwapForRepay,
@@ -437,14 +441,15 @@ contract AaveLeverageStrategy is
         WETH.approve(address(AAVE_POOL), amount);
         AAVE_POOL.repay(address(WETH), amount, VARIABLE_RATE_MODE, forwarder);
 
-        AAVE_POOL.withdraw(address(WSTETH), wstethToWithdraw, address(this));
+        IStrategyCallForwarder(forwarder).doCall(
+            address(AAVE_POOL),
+            abi.encodeWithSelector(IAavePool.withdraw.selector, address(WSTETH), wstethToWithdraw, address(this))
+        );
 
         WSTETH.approve(address(SWAP_ADAPTER), wstethToSwapForRepay);
         SWAP_ADAPTER.swapExactInput(
             address(WSTETH), address(WETH), wstethToSwapForRepay, minWethOutFromSwap, address(this)
         );
-
-        owed; // used by caller after this returns; kept as a parameter for symmetry with _executeBuild
     }
 
     // =================================================================================
@@ -488,11 +493,9 @@ contract AaveLeverageStrategy is
                     revert CollateralExceedsWithdrawAmount(wstethToSwapForRepay, _wsteth);
                 }
 
-                callForwarder.doCall(
-                    address(A_WSTETH), abi.encodeWithSelector(IERC20.approve.selector, address(this), _wsteth)
-                );
-                IERC20(address(A_WSTETH)).safeTransferFrom(forwarder, address(this), _wsteth);
-
+                // No aToken movement: the collateral stays in the forwarder's Aave account until
+                // _executeUnwind has repaid the debt, at which point the forwarder withdraws it
+                // itself. See _executeUnwind's @dev note for why pulling it here would revert.
                 AAVE_POOL.flashLoanSimple(
                     address(this),
                     address(WETH),
