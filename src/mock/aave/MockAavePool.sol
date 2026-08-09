@@ -45,4 +45,12 @@ contract MockAavePool {
         require(ASSET.transfer(to, amount), "MockAavePool: transfer failed");
         return amount;
     }
+
+    /**
+     * @notice Health-factor gate that MockAToken calls on every account-to-account transfer.
+     * @dev This pool is supply-only — it has no borrow surface, so no position it holds can ever be
+     *      unhealthy and the check is a genuine no-op. It exists so MockAToken can carry one hook
+     *      shape for both pool mocks; in MockAaveLeveragePool the equivalent check is real.
+     */
+    function finalizeTransfer(address) external pure {}
 }

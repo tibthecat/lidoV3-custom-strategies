@@ -36,6 +36,8 @@ contract MockAaveLeveragePool {
     error UnsupportedAsset(address asset);
     error InsufficientLiquidity(uint256 available, uint256 requested);
     error FlashLoanCallbackFailed();
+    error HealthFactorTooLow(address user, uint256 healthFactor);
+    error BorrowExceedsLtv(address user, uint256 debtBase, uint256 maxBorrowBase);
 
     uint256 public constant VARIABLE_RATE_MODE = 2;
 
@@ -43,10 +45,14 @@ contract MockAaveLeveragePool {
     uint256 public constant LTV_BPS = 7850;
     uint256 public constant LIQUIDATION_THRESHOLD_BPS = 8250;
 
-    /// @dev Fixed wstETH -> WETH price, 1e27 fixed point (Aave "ray"). ~1.15 approximates
+    /// @dev Notional wstETH -> WETH price, 1e27 fixed point (Aave "ray"). ~1.15 approximates
     /// wstETH's stETH-accrual premium over ETH at time of writing; a real deployment reads this
     /// from Aave's oracle instead, which will drift over time as stETH accrues rewards.
-    uint256 public constant WSTETH_PRICE_IN_WETH_RAY = 1.15e27;
+    /// @dev Deliberately mutable (see setWstethPriceInWethRay) rather than constant, so tests can
+    /// move it. Two things need that: exercising the strategy's MIN_HEALTH_FACTOR_WAD floor under a
+    /// falling price, and driving this pool's price *away* from MockSwapAdapter's — which is what
+    /// an oracle misconfiguration looks like from the strategy's point of view.
+    uint256 public WSTETH_PRICE_IN_WETH_RAY = 1.15e27;
 
     uint16 public constant FLASHLOAN_PREMIUM_TOTAL = 5; // 0.05%, matches Aave v3 mainnet default
 
@@ -79,9 +85,13 @@ contract MockAaveLeveragePool {
         A_WSTETH.mint(onBehalfOf, amount);
     }
 
+    /// @dev Real Aave runs ValidationLogic.validateHFAndLtv after the burn, so a withdrawal that
+    /// would leave the caller undercollateralized reverts. Without that check here, a mock lets a
+    /// leveraged account walk its own collateral out from under live debt.
     function withdraw(address asset, uint256 amount, address to) external returns (uint256) {
         if (asset != address(WSTETH)) revert UnsupportedAsset(asset);
         A_WSTETH.burn(msg.sender, amount);
+        _checkHealthFactor(msg.sender);
         WSTETH.safeTransfer(to, amount);
         return amount;
     }
@@ -105,6 +115,10 @@ contract MockAaveLeveragePool {
         if (available < amount) revert InsufficientLiquidity(available, amount);
 
         DEBT_WETH.mint(onBehalfOf, amount);
+        // Real Aave gates borrowing on LTV (a stricter bar than the liquidation threshold) via
+        // ValidationLogic.validateBorrow, so an over-leveraged build fails here rather than only at
+        // the strategy's own post-hoc health-factor check.
+        _checkBorrowWithinLtv(onBehalfOf);
         WETH.safeTransfer(msg.sender, amount);
     }
 
@@ -182,8 +196,7 @@ contract MockAaveLeveragePool {
             uint256 healthFactor
         )
     {
-        uint256 collateralWsteth = A_WSTETH.balanceOf(user);
-        totalCollateralBase = (collateralWsteth * WSTETH_PRICE_IN_WETH_RAY) / 1e27;
+        totalCollateralBase = _collateralBase(user);
         totalDebtBase = DEBT_WETH.balanceOf(user);
 
         ltv = LTV_BPS;
@@ -192,16 +205,65 @@ contract MockAaveLeveragePool {
         uint256 maxBorrowBase = (totalCollateralBase * LTV_BPS) / 10_000;
         availableBorrowsBase = maxBorrowBase > totalDebtBase ? maxBorrowBase - totalDebtBase : 0;
 
-        if (totalDebtBase == 0) {
-            healthFactor = type(uint256).max;
-        } else {
-            healthFactor = (totalCollateralBase * LIQUIDATION_THRESHOLD_BPS * 1e18) / (10_000 * totalDebtBase);
-        }
+        healthFactor = _healthFactor(user);
+    }
+
+    /**
+     * @notice Health-factor gate that MockAToken calls on every account-to-account aToken transfer.
+     * @dev Mirrors real Aave's Pool.finalizeTransfer -> ValidationLogic.validateHFAndLtv. This is
+     *      what makes "pull the collateral out before repaying the debt" fail in tests instead of
+     *      only on mainnet.
+     */
+    function finalizeTransfer(address from) external view {
+        _checkHealthFactor(from);
+    }
+
+    // =================================================================================
+    // RISK CHECKS
+    // =================================================================================
+
+    function _collateralBase(address user) internal view returns (uint256) {
+        return (A_WSTETH.balanceOf(user) * WSTETH_PRICE_IN_WETH_RAY) / 1e27;
+    }
+
+    /// @dev 1e18-scaled, type(uint256).max when the user has no debt — same convention as Aave.
+    function _healthFactor(address user) internal view returns (uint256) {
+        uint256 debtBase = DEBT_WETH.balanceOf(user);
+        if (debtBase == 0) return type(uint256).max;
+
+        return (_collateralBase(user) * LIQUIDATION_THRESHOLD_BPS * 1e18) / (10_000 * debtBase);
+    }
+
+    /// @dev Applied after anything that reduces a user's collateral (withdraw, aToken transfer).
+    /// Aave's own liquidation floor is a health factor of exactly 1e18; the *strategy's*
+    /// MIN_HEALTH_FACTOR_WAD is a separate, stricter bar checked by the strategy itself.
+    function _checkHealthFactor(address user) internal view {
+        uint256 healthFactor = _healthFactor(user);
+        if (healthFactor < 1e18) revert HealthFactorTooLow(user, healthFactor);
+    }
+
+    /// @dev Applied after borrowing. Note this uses LTV, not the liquidation threshold — Aave lets
+    /// you hold a position down to LT but only lets you *open* debt up to LTV.
+    function _checkBorrowWithinLtv(address user) internal view {
+        uint256 debtBase = DEBT_WETH.balanceOf(user);
+        if (debtBase == 0) return;
+
+        uint256 maxBorrowBase = (_collateralBase(user) * LTV_BPS) / 10_000;
+        if (debtBase > maxBorrowBase) revert BorrowExceedsLtv(user, debtBase, maxBorrowBase);
     }
 
     // =================================================================================
     // TEST/DEPLOY HELPERS (not part of the real Aave surface)
     // =================================================================================
+
+    /// @notice Moves the notional oracle price. Not part of the real Aave surface.
+    /// @dev Lets tests simulate a falling wstETH/ETH rate (to exercise health-factor floors and
+    ///      liquidation proximity) and, by moving this without moving MockSwapAdapter's rate, an
+    ///      oracle/market divergence — the shape of the March 2026 CAPO misconfiguration.
+    /// @param priceRay New wstETH price denominated in WETH, 1e27 fixed point.
+    function setWstethPriceInWethRay(uint256 priceRay) external {
+        WSTETH_PRICE_IN_WETH_RAY = priceRay;
+    }
 
     /// @notice Funds this mock with WETH liquidity so it can serve borrows/flash loans in tests.
     function seedLiquidity(uint256 wethAmount) external {
