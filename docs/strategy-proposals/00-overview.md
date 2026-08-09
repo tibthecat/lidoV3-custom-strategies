@@ -8,37 +8,46 @@ Research pass on candidate strategies to add alongside `AaveStrategy`, `MellowSt
   `MellowStrategy` + `GGVStrategy` complete.
 - **Six proposals, down from eight.** Two were cut on review; see §6.
 
-> **Note:** `docs/` is gitignored (`.gitignore:28`), so these files are local-only and nothing under
-> `docs/` is tracked. That's presumably deliberate for the large mirrored reference dumps
-> (`llms-full.txt`), but this is original work product. If you want it committed, it needs a
-> `!docs/strategy-proposals/` negation or a different location — flagging rather than changing your
-> ignore rules unasked.
+**Verification key used throughout:** ✅ = checked directly against this repo's source code or a
+protocol's own primary source (contract code, official docs) I read myself. 🔶 = drawn from
+secondary sources (news write-ups, blog posts, search-engine summaries) and **not** independently
+confirmed against a primary source or live on-chain/market data. Unmarked prose is analysis built on
+the marked facts, not an additional claim needing its own source. §5 collects every 🔶 that could
+change a proposal's viability.
 
 ---
 
 ## 1. What the market is actually doing
 
-| Source | What they built | Takeaway for us |
-|---|---|---|
-| **Chorus One** | PoC leveraged staking on stVaults using **Morpho** callbacks — "enter a leveraged position in a single transaction, at any target leverage level, without looping", gas constant regardless of leverage. Product line is "vanilla staking" + "looped staking". | Validates leverage as the #1 differentiator. They chose Morpho over Aave. See [01](01-morpho-leverage.md). |
-| **Lido stRATEGY vault** (Mellow Core Vault stack, ~$70M) | Allocates ETH/wstETH across **Aave, Spark, Ethena, Fluid**; 1% mgmt + 10% perf fee; 7-day avg APY ~3.7%. | Multi-venue rotation is the mainstream "safe" product. See [02](02-lending-router.md). |
-| **GG Vault (Veda Labs)** | One-click "blue-chip DeFi" Boring Vault, ETH/wstETH in. | Already integrated (`GGVStrategy`). |
-| **Mellow DVV** | Decentralised Validator Vault. | Already integrated (`MellowStrategy`). |
-| **Symbiotic** | wstETH is **64.3%** of all collateral restaked. **Core V2 (1 Jul 2026)** pivoted from restaking to collateral markets, routing idle vault capital into Aave/Morpho. | Largest untapped wstETH venue, but V2 changes the thesis. See [05](05-symbiotic-restaking.md). |
-| **Pendle** | PT/YT yield tokenisation; PT bought at a discount = fixed APY to maturity. Runs concentrated markets for major LSTs including wstETH. | The only way to offer a *fixed* rate. See [03](03-pendle-fixed-rate.md). |
+Every row below is 🔶 — drawn from public write-ups, not from a primary source I read myself (no
+protocol docs, no on-chain query). Treat the specific figures (TVL, APY, dates, percentages) as
+indicative, not current. The one exception is the "already integrated" half of the last two rows,
+marked separately: that's ✅, verifiable directly in this repo's `src/strategy/`.
 
-**One important reality check on leverage.** April 2026: wstETH staking ~3.8% vs Spark USDS borrow
-~5.5% — the unlooped carry was *negative*. Leverage strategies are not structurally profitable; they
-are a bet on a spread that is not reliably positive. Any leverage strategy needs rate-aware entry
-gating, not just a health-factor floor. I could not verify current live APRs and have deliberately
-quoted no forward-looking numbers anywhere.
+| | Source | What they built | Takeaway for us |
+|---|---|---|---|
+| 🔶 | **Chorus One** | PoC leveraged staking on stVaults using **Morpho** callbacks — "enter a leveraged position in a single transaction, at any target leverage level, without looping", gas constant regardless of leverage. Product line is "vanilla staking" + "looped staking". | Validates leverage as the #1 differentiator. They chose Morpho over Aave. See [01](01-morpho-leverage.md). |
+| 🔶 | **Lido stRATEGY vault** (Mellow Core Vault stack, ~$70M) | Allocates ETH/wstETH across **Aave, Spark, Ethena, Fluid**; 1% mgmt + 10% perf fee; 7-day avg APY ~3.7%. | Multi-venue rotation is the mainstream "safe" product. See [02](02-lending-router.md). |
+| 🔶 / ✅ | **GG Vault (Veda Labs)** | One-click "blue-chip DeFi" Boring Vault, ETH/wstETH in. | Already integrated (`GGVStrategy`) — the integration itself is ✅, confirmed in this repo's code. |
+| 🔶 / ✅ | **Mellow DVV** | Decentralised Validator Vault. | Already integrated (`MellowStrategy`) — the integration itself is ✅, confirmed in this repo's code. |
+| 🔶 | **Symbiotic** | wstETH is **64.3%** of all collateral restaked. **Core V2 (1 Jul 2026)** pivoted from restaking to collateral markets, routing idle vault capital into Aave/Morpho. | Largest untapped wstETH venue, but V2 changes the thesis. See [05](05-symbiotic-restaking.md). |
+| 🔶 | **Pendle** | PT/YT yield tokenisation; PT bought at a discount = fixed APY to maturity. Runs concentrated markets for major LSTs including wstETH. | The only way to offer a *fixed* rate. See [03](03-pendle-fixed-rate.md). |
+
+🔶 **Reality check on leverage — an unverified rate snapshot, not a live quote.** April 2026: wstETH
+staking ~3.8% vs Spark USDS borrow ~5.5% — the unlooped carry was *negative*. Leverage strategies are
+not structurally profitable; they are a bet on a spread that is not reliably positive. Any leverage
+strategy needs rate-aware entry gating, not just a health-factor floor. I could not verify current
+live APRs and have deliberately quoted no forward-looking numbers anywhere — this single secondhand
+datapoint is the exception, kept because the *shape* of the argument (carry can go negative) matters
+more than its exact figures, which will already be stale by the time anyone reads this.
 
 ---
 
 ## 2. Constraints any new strategy must satisfy
 
 Read this before evaluating the proposals — several otherwise-attractive strategies are awkward
-specifically because of how this codebase is built. Claims here were checked against source.
+specifically because of how this codebase is built. **✅ Every factual claim in §2 is checked
+directly against this repo's own source**, with file:line citations — none of it is 🔶.
 
 ### 2.1 Debt-asset congruence (the dominant axis)
 
@@ -153,6 +162,11 @@ is what makes [06](06-composite-router.md)'s nested-forwarder custody model viab
 
 \* PT-wstETH is oracle-free if `wstethOf` reports par. Effort: M ≈ 1–3 wks, L ≈ 3–6 wks, incl. tests.
 
+**Marker note:** the *Congruent/Exit/Oracle* columns are ✅ — they follow mechanically from §2's
+repo-verified constraints applied to each venue's mechanics. *Risk* and *Effort* are judgment calls,
+not sourced claims, so they carry no marker. The *Why* column and each proposal's own market framing
+draw on 🔶 facts from §1 — see each file's Sources list and §5 for what's unverified in it.
+
 ---
 
 ## 4. Recommended sequencing
@@ -177,16 +191,34 @@ three times.
 
 ---
 
-## 5. Honest gaps
+## 5. Honest gaps — the full 🔶 register
 
-Things I could not verify and that should be checked before committing effort:
+Every 🔶-marked claim in this document that could change a proposal's viability, in one place. None
+of these were checked against a primary source or live data; all should be re-verified before
+committing real effort, since several are also time-sensitive and will be stale by the time this is
+read.
 
-- **Live APRs anywhere.** No current rate data for any venue; the April 2026 negative-carry figure is
-  the only concrete rate datapoint and it's second-hand.
-- **Pendle wstETH market depth and active maturities.** Markets exist; depth is unverified and
-  determines whether [03] is viable at all.
-- **Curve wstETH/ETH realised fee vs emissions APR.** [04] is explicitly gated on this.
-- **Whether existing Symbiotic V1 curated wstETH vaults remain actively supported** post-V2 pivot.
+**Gates — block a specific proposal outright if wrong:**
+- **Pendle wstETH market depth and active maturities** (§1, [03]). Markets exist; depth is
+  unverified and determines whether [03] is viable at all — its own file gates on this explicitly.
+- **Curve wstETH/ETH realised fee vs emissions APR** (§1, [04]). [04]'s own §Verdict is explicitly
+  conditional on this being checked before writing code.
+- **Whether Symbiotic V1 curated wstETH vaults remain actively supported post-V2 pivot** (§1, [05]).
+  If curators have migrated attention to V2, the V1 recommendation in [05] weakens.
+
+**Background facts — shape the framing/sequencing but don't gate a specific file:**
+- **Live APRs anywhere.** No current rate data for any venue in this document; the April 2026
+  negative-carry figure (§1) is the only concrete rate datapoint offered and it's second-hand.
+- **Chorus One's Morpho PoC**, as described (§1) — single blog source, not cross-checked against
+  their own contracts or a second outlet.
+- **Lido stRATEGY's ~$70M TVL, 1%/10% fee structure, ~3.7% 7-day APY, and its Aave/Spark/Ethena/Fluid
+  allocation** (§1) — single blog source; the APY figure in particular is a point-in-time snapshot
+  that has certainly moved.
+- **Symbiotic's 64.3% wstETH-collateral-share statistic and the 1 Jul 2026 Core V2 launch/pivot
+  claims** (§1, and the V1/V2 table in [05]) — secondary news sources (The Block, a press-release
+  wire), not Symbiotic's own docs or a contract read.
+- **Ethena sUSDe's historical 4–30% (mostly 8–18%) realised APY range** (§6) — secondary source,
+  relevant only if the folded-in PT-sUSDe idea in [03] is ever pursued.
 
 ---
 
@@ -228,24 +260,31 @@ answer before any Solidity, not a strategy to schedule.
 
 Beyond the two cuts:
 
-- **[04] Curve — a mechanism error of mine, corrected.** The first draft's central objection was that
-  wstETH's appreciation against ETH makes a correlated-pair LP continuously sell the winner. That is
-  **wrong for a modern pool**: Stableswap-NG uses a rate provider for wstETH, centring the curve on
-  wstETH's true accruing redemption rate. The drift objection is defused. The objection that survives
-  is thinner and different — organic fee revenue on this pair is low (a single 0.30% swap costs a
-  trader over a month of staking income, suppressing the very flow an LP earns from), making returns
-  emissions-dependent. The proposal is now gated on data rather than rejected on a bad mechanism.
-- **[05] Symbiotic — thesis updated for Core V2.** V2 launched 1 July 2026 and routes idle vault
-  capital into Aave/Morpho. That partly collapses the "diversified from lending" argument and
-  introduces a V1-vs-V2 choice that didn't exist in the first draft. Recommendation is now explicitly
-  V1, with the reasoning laid out in a comparison table.
-- **[01] Morpho — asserted claims replaced with verified ones.** Callback ordering, `onBehalf`
-  authorization asymmetry and fee-free flash loans were checked against `morpho-blue/src/Morpho.sol`.
-  All held. Added the custody caveat that follows from Morpho invoking the callback on `msg.sender`:
-  wstETH transits the strategy mid-transaction rather than staying in the forwarder.
-- **[06] Composite — a worry resolved.** The first draft flagged that fragmenting stv across child
-  forwarders might reduce minting capacity. Checked: capacity is strictly linear in assets, so
-  fragmentation is capacity-neutral (§2.5). The recommended custody model is safe on that axis.
+- **[04] Curve — a mechanism error of mine, corrected. ✅** The first draft's central objection was
+  that wstETH's appreciation against ETH makes a correlated-pair LP continuously sell the winner.
+  That is **wrong for a modern pool**: Stableswap-NG uses a rate provider for wstETH, centring the
+  curve on wstETH's true accruing redemption rate — checked against Curve's own Stableswap-NG docs
+  (see Sources), so this correction is ✅, not 🔶. The drift objection is defused. The objection that
+  survives is thinner and different — organic fee revenue on this pair is low (a single 0.30% swap
+  costs a trader over a month of staking income, suppressing the very flow an LP earns from), making
+  returns emissions-dependent. That surviving claim is my own arithmetic on public rate figures, not
+  a sourced fact — unmarked. Note the mechanism check is pool-*type*-level; whether *this specific*
+  wstETH/ETH pool actually has a correctly configured rate provider is still unverified — [04]'s own
+  implementation plan flags pinning and verifying that before building.
+- **[05] Symbiotic — thesis updated for Core V2. 🔶** V2 launched 1 July 2026 and routes idle vault
+  capital into Aave/Morpho, per the secondary sources listed in §5. That partly collapses the
+  "diversified from lending" argument and introduces a V1-vs-V2 choice that didn't exist in the first
+  draft. Recommendation is now explicitly V1, with the reasoning laid out in a comparison table — but
+  the underlying V2 facts driving that table are 🔶, not independently confirmed.
+- **[01] Morpho — asserted claims replaced with verified ones. ✅** Callback ordering, `onBehalf`
+  authorization asymmetry and fee-free flash loans were checked against `morpho-blue/src/Morpho.sol`
+  directly — a primary source, so ✅. All held. Added the custody caveat that follows from Morpho
+  invoking the callback on `msg.sender`: wstETH transits the strategy mid-transaction rather than
+  staying in the forwarder.
+- **[06] Composite — a worry resolved. ✅** The first draft flagged that fragmenting stv across child
+  forwarders might reduce minting capacity. Checked against this repo's own `StvStETHPool` math
+  (§2.5): capacity is strictly linear in assets, so fragmentation is capacity-neutral. Repo source,
+  so ✅. The recommended custody model is safe on that axis.
 - **Numbering** — the composite proposal moved from 08 to 06; cross-references updated.
 
 ---
