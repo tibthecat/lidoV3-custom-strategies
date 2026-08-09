@@ -8,9 +8,10 @@ import {Distributor} from "src/Distributor.sol";
 import {Factory} from "src/Factory.sol";
 import {StvPool} from "src/StvPool.sol";
 import {WithdrawalQueue} from "src/WithdrawalQueue.sol";
+import {AaveLeverageStrategyFactory} from "src/factories/AaveLeverageStrategyFactory.sol";
+import {AaveStrategyFactory} from "src/factories/AaveStrategyFactory.sol";
 import {GGVStrategyFactory} from "src/factories/GGVStrategyFactory.sol";
 import {MellowStrategyFactory} from "src/factories/MellowStrategyFactory.sol";
-import {AaveStrategyFactory} from "src/factories/AaveStrategyFactory.sol";
 import {IDashboard} from "src/interfaces/core/IDashboard.sol";
 import {ILido} from "src/interfaces/core/ILido.sol";
 import {IStakingVault} from "src/interfaces/core/IStakingVault.sol";
@@ -53,7 +54,22 @@ contract StvPoolHarness is Test {
         NONE,
         GGV,
         MELLOW,
-        AAVE
+        AAVE,
+        AAVE_LEVERAGE
+    }
+
+    /// @dev AaveLeverageStrategyFactory takes six market-level constructor arguments and two
+    /// per-deployment ones, which is past the point where a bare tuple in `deployParams` is
+    /// readable. Encode this struct instead: abi.encode(AaveLeverageDeployParams({...})).
+    struct AaveLeverageDeployParams {
+        address aavePool;
+        address aToken;
+        address weth;
+        address debtWeth;
+        address swapAdapter;
+        uint8 eModeCategoryId;
+        bool allowListEnabled;
+        uint256 minHealthFactorWad;
     }
 
     struct DeploymentConfig {
@@ -170,6 +186,14 @@ contract StvPoolHarness is Test {
                 abi.decode(config.deployParams, (address, address, bool));
             strategyDeployBytes = abi.encode(allowListEnabled);
             strategyFactoryAddress = address(new AaveStrategyFactory(aavePool, aToken));
+        } else if (config.strategyKind == StrategyKind.AAVE_LEVERAGE) {
+            AaveLeverageDeployParams memory p = abi.decode(config.deployParams, (AaveLeverageDeployParams));
+            strategyDeployBytes = abi.encode(p.allowListEnabled, p.minHealthFactorWad);
+            strategyFactoryAddress = address(
+                new AaveLeverageStrategyFactory(
+                    p.aavePool, p.aToken, p.weth, p.debtWeth, p.swapAdapter, p.eModeCategoryId
+                )
+            );
         }
         // StrategyKind.NONE: strategyFactoryAddress remains address(0)
 
