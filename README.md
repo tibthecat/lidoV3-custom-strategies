@@ -2,6 +2,45 @@
 
 Liquid staking pool system built on Lido V3 vaults with support for minting and external yield strategies.
 
+## Prerequisites
+
+| Tool | Version | Needed for |
+|------|---------|------------|
+| [Foundry](https://book.getfoundry.sh/getting-started/installation) (`forge`, `cast`, `anvil`) | current release — run `foundryup` | everything (build, test, deploy) |
+| [`just`](https://github.com/casey/just#installation) | ≥ 1.43.1 (version CI pins) | all `just` recipes |
+| `git` | any recent | dependencies are git submodules |
+| `bash` | any recent | several `just` recipes are `#!/usr/bin/env bash` scripts |
+| [`jq`](https://jqlang.github.io/jq/) | any recent | `deploy-all`, `verify-all`, reading `deployments/*.json` |
+| GNU coreutils (`date`, `sed`) | any recent | timestamped filenames in `deploy-all` |
+| [Node.js](https://nodejs.org/) with `corepack` (ships with Node ≥ 16.9) + `yarn` | any recent LTS | **only** `just core-init` / `just core-deploy` (local Lido core) |
+
+Notes:
+
+- **Windows: use WSL2.** The `just` recipes assume a POSIX shell plus `bash`/`jq`/`date`/`sed`, and a stale
+  Windows-global Foundry is a known source of spurious fork-test failures (see
+  [Testing](#testing)). Run the whole workflow inside WSL with its own `foundryup`-installed Foundry.
+- Foundry's `solc` 0.8.30 (pinned in `foundry.toml`) is downloaded automatically on first build — no
+  separate install.
+- `just` itself needs no Rust unless you install it via `cargo install just@1.43.1` (what CI does); the
+  prebuilt binaries and OS packages work fine.
+- `ETHERSCAN_API_KEY` is only required when `PUBLISH_SOURCES` is set (source verification on live
+  networks).
+
+### First-time setup
+
+```bash
+git clone --recurse-submodules <repo-url>
+cd lidoV3-custom-strategies
+# already cloned without submodules:
+git submodule update --init --recursive
+
+foundryup          # install / update Foundry
+forge build        # downloads solc 0.8.30, compiles
+just test-unit     # sanity check, needs no env vars
+
+cp .env.example .env.hoodi.local   # then fill in RPC_URL / CORE_LOCATOR_ADDRESS / DEPLOYER / PRIVATE_KEY
+```
+
 ## Quick Start
 
 ```bash
