@@ -39,7 +39,9 @@ contract AaveLeverageStrategySupplyTest is SetupAaveLeverageStrategy {
 
     function test_Supply_RevertWhenNothingSupplied() public {
         vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(AaveLeverageStrategy.ZeroArgument.selector, "msg.value, assets and params"));
+        vm.expectRevert(
+            abi.encodeWithSelector(AaveLeverageStrategy.ZeroArgument.selector, "msg.value, assets and params")
+        );
         strategy.supply(address(0), 0, "");
     }
 
@@ -98,13 +100,15 @@ contract AaveLeverageStrategySupplyTest is SetupAaveLeverageStrategy {
         strategy.supply(address(0), 0, abi.encode(flashBorrowWeth, extraMint));
     }
 
-    /// @dev The strategy borrows in the forwarder's name via Aave credit delegation, which the
-    /// forwarder must grant first. That grant is made lazily on the first leveraged supply.
-    function test_Supply_BuildGrantsBorrowDelegationLazily() public {
+    /// @dev The strategy borrows in the forwarder's name via Aave credit delegation. The grant is
+    /// made per transaction for exactly the amount owed and consumed by the borrow, so a forwarder
+    /// holds no standing borrow authority — the state a compromised or upgraded strategy would
+    /// otherwise be able to draw on.
+    function test_Supply_BuildLeavesNoStandingBorrowDelegation() public {
         _openBasePosition(alice, 4 ether);
         address fwd = _forwarderOf(alice);
 
-        assertEq(debtWeth.borrowAllowance(fwd, address(strategy)), 0, "no delegation before the first build");
+        assertEq(debtWeth.borrowAllowance(fwd, address(strategy)), 0, "no delegation before the build");
 
         uint256 flashBorrowWeth = 1 ether;
         bytes memory params = abi.encode(flashBorrowWeth, _mintableFor(alice, flashBorrowWeth));
@@ -112,25 +116,27 @@ contract AaveLeverageStrategySupplyTest is SetupAaveLeverageStrategy {
         vm.prank(alice);
         strategy.supply(address(0), 0, params);
 
-        assertEq(
-            debtWeth.borrowAllowance(fwd, address(strategy)),
-            type(uint256).max,
-            "delegation should be granted once, unlimited"
-        );
+        assertGt(strategy.debtWethOf(alice), 0, "the build must actually have borrowed");
+        assertEq(debtWeth.borrowAllowance(fwd, address(strategy)), 0, "delegation must be fully spent by the borrow");
     }
 
-    function test_Supply_BuildTwiceReusesExistingDelegation() public {
+    /// @dev Each build grants its own delegation, so a second one works with nothing left over from
+    /// the first.
+    function test_Supply_BuildTwiceGrantsDelegationEachTime() public {
         _openBasePosition(alice, 8 ether);
+        address fwd = _forwarderOf(alice);
 
         uint256 flash = 1 ether;
         vm.startPrank(alice);
         strategy.supply(address(0), 0, abi.encode(flash, _mintableFor(alice, flash)));
         uint256 debtAfterFirst = strategy.debtWethOf(alice);
+        assertEq(debtWeth.borrowAllowance(fwd, address(strategy)), 0, "nothing left standing after the first");
+
         strategy.supply(address(0), 0, abi.encode(flash, _mintableFor(alice, flash)));
         vm.stopPrank();
 
         assertGt(strategy.debtWethOf(alice), debtAfterFirst, "second build adds more debt");
-        assertEq(debtWeth.borrowAllowance(_forwarderOf(alice), address(strategy)), type(uint256).max);
+        assertEq(debtWeth.borrowAllowance(fwd, address(strategy)), 0, "nothing left standing after the second");
     }
 
     /// @dev Base collateral and leverage can be opened in a single call.

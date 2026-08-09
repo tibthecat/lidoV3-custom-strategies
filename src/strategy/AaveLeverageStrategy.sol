@@ -69,11 +69,16 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
  *    else in this codebase for custody) has no executeOperation implementation and is not
  *    upgraded to have one — it stays a generic, minimal forwarder. This strategy contract itself
  *    is therefore the flash-loan receiver, and it borrows WETH `onBehalfOf` the user's forwarder
- *    via Aave's credit-delegation mechanism: the forwarder must have called
- *    `DEBT_WETH.approveDelegation(strategy, ...)` once (done lazily, on first leveraged supply)
- *    before the strategy can open debt in the forwarder's name. Repaying debt and supplying
- *    collateral on someone else's behalf needs no such delegation in Aave v3 — only borrowing
- *    does — so the unwind path does not need it.
+ *    via Aave's credit-delegation mechanism: the forwarder calls
+ *    `DEBT_WETH.approveDelegation(strategy, amount)` before the strategy can open debt in its
+ *    name. That grant is made *per transaction, for exactly the amount owed*, inside the
+ *    flash-loan callback, and the borrow consumes it — so between transactions a forwarder has
+ *    zero outstanding borrow authority. The alternative (grant once, unlimited, lazily on first
+ *    use) is cheaper but leaves every user permanently exposed to whatever this proxy is upgraded
+ *    to; opening debt in someone's name is the one power here that creates an obligation rather
+ *    than moving an asset, so it is scoped as tightly as the mechanism allows. Repaying debt and
+ *    supplying collateral on someone else's behalf needs no delegation in Aave v3 — only
+ *    borrowing does — so the unwind path does not need it.
  *
  * 4. HEALTH FACTOR IS THE ONLY RISK GATE IN THIS PHASE. There is no separate leverage-multiple
  *    cap, no automated deleveraging/liquidation-protection bot, and no interest-rate-mode
@@ -316,8 +321,8 @@ contract AaveLeverageStrategy is
         if (params.length != 0) {
             (uint256 flashBorrowWeth, uint256 wstethToMint) = abi.decode(params, (uint256, uint256));
             if (flashBorrowWeth != 0) {
-                _ensureBorrowDelegation(callForwarder);
-
+                // Borrow delegation is granted inside the callback, for exactly the amount owed,
+                // and consumed by the borrow itself — see _executeBuild.
                 AAVE_POOL.flashLoanSimple(
                     address(this),
                     address(WETH),
@@ -332,19 +337,6 @@ contract AaveLeverageStrategy is
         }
 
         emit StrategySupplied(msgSender, referral, msg.value, stv, assets, params);
-    }
-
-    /// @dev Grants this strategy unlimited credit delegation from the forwarder if not already
-    /// granted. One-time per forwarder; idempotent to call. Delegation lives on the debt token,
-    /// not on this contract, so it survives across supply() calls.
-    function _ensureBorrowDelegation(IStrategyCallForwarder callForwarder) internal {
-        uint256 existing = DEBT_WETH.borrowAllowance(address(callForwarder), address(this));
-        if (existing < type(uint256).max) {
-            callForwarder.doCall(
-                address(DEBT_WETH),
-                abi.encodeWithSelector(DEBT_WETH.approveDelegation.selector, address(this), type(uint256).max)
-            );
-        }
     }
 
     // =================================================================================
@@ -411,9 +403,29 @@ contract AaveLeverageStrategy is
             )
         );
 
+        // Credit delegation is granted here, for exactly this borrow, and consumed by it — rather
+        // than granted once and left standing. A forwarder therefore carries no borrow authority
+        // between transactions, which matters because this strategy sits behind an upgradeable
+        // proxy: a standing unlimited delegation would let any future implementation open debt in
+        // a user's name without their involvement.
+        callForwarder.doCall(
+            address(DEBT_WETH), abi.encodeWithSelector(DEBT_WETH.approveDelegation.selector, address(this), owed)
+        );
+
         // Debt is opened in the forwarder's name; the borrowed WETH lands here (the caller of
         // borrow()) so it can be used to repay the flash loan below.
         AAVE_POOL.borrow(asset, owed, VARIABLE_RATE_MODE, AAVE_REFERRAL_CODE, forwarder);
+
+        // Aave decrements the allowance by the amount borrowed, so the grant above should already
+        // be spent to exactly zero. Clearing any residual makes "no standing delegation" an
+        // unconditional post-condition rather than a bet on Aave's internal accounting staying as
+        // it is; in the expected case the branch is not taken and this costs one storage read.
+        if (DEBT_WETH.borrowAllowance(forwarder, address(this)) != 0) {
+            callForwarder.doCall(
+                address(DEBT_WETH),
+                abi.encodeWithSelector(DEBT_WETH.approveDelegation.selector, address(this), uint256(0))
+            );
+        }
     }
 
     /**
@@ -441,7 +453,8 @@ contract AaveLeverageStrategy is
         WETH.approve(address(AAVE_POOL), amount);
         AAVE_POOL.repay(address(WETH), amount, VARIABLE_RATE_MODE, forwarder);
 
-        IStrategyCallForwarder(forwarder).doCall(
+        IStrategyCallForwarder callForwarder = IStrategyCallForwarder(forwarder);
+        callForwarder.doCall(
             address(AAVE_POOL),
             abi.encodeWithSelector(IAavePool.withdraw.selector, address(WSTETH), wstethToWithdraw, address(this))
         );
