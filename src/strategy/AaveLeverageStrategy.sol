@@ -131,6 +131,14 @@ contract AaveLeverageStrategy is
     /// off-chain quote a caller used and this transaction's execution.
     uint256 public immutable MIN_HEALTH_FACTOR_WAD;
 
+    /// @dev Aave efficiency-mode category the per-user forwarders opt into, or 0 to stay out of
+    /// E-Mode entirely. wstETH-collateral/WETH-debt looping is only economically viable inside the
+    /// ETH-correlated category: outside it the liquidation threshold is far lower, so the same
+    /// health-factor floor permits dramatically less leverage. The id is a property of the target
+    /// Aave market (Core and Prime number their categories independently), which is why it is
+    /// supplied at deploy time rather than discovered on-chain.
+    uint8 public immutable E_MODE_CATEGORY_ID;
+
     // ================================================================================
     // STORAGE
     // ================================================================================
@@ -207,6 +215,7 @@ contract AaveLeverageStrategy is
         ISwapAdapter swapAdapter;
         bool allowListEnabled;
         uint256 minHealthFactorWad;
+        uint8 eModeCategoryId;
     }
 
     constructor(AaveLeverageConfig memory cfg)
@@ -229,6 +238,7 @@ contract AaveLeverageStrategy is
         DEBT_WETH = IAaveVariableDebtToken(cfg.debtWeth);
         SWAP_ADAPTER = cfg.swapAdapter;
         MIN_HEALTH_FACTOR_WAD = cfg.minHealthFactorWad;
+        E_MODE_CATEGORY_ID = cfg.eModeCategoryId;
 
         _pauseFeature(SUPPLY_FEATURE);
 
@@ -300,6 +310,7 @@ contract AaveLeverageStrategy is
         }
 
         IStrategyCallForwarder callForwarder = _getOrCreateCallForwarder(msgSender);
+        _ensureEMode(callForwarder);
 
         if (msg.value > 0) {
             stv = StvStETHPool(payable(POOL)).depositETH{value: msg.value}(address(callForwarder), referral);
@@ -337,6 +348,26 @@ contract AaveLeverageStrategy is
         }
 
         emit StrategySupplied(msgSender, referral, msg.value, stv, assets, params);
+    }
+
+    /**
+     * @dev Opts the forwarder into E-Mode if it is not already, before any collateral is supplied
+     * or debt opened. Unlike borrow delegation this is not an authority grant — it is a setting on
+     * the forwarder's own Aave account that only widens its own borrowing envelope, so it is set
+     * once and left in place rather than scoped per transaction.
+     *
+     * Ordering matters: Aave rejects an E-Mode change that would leave the position unhealthy or
+     * that strands debt outside the category, so it is applied at the top of supply(), before the
+     * first collateral or borrow exists. Idempotent, and a no-op entirely when the strategy was
+     * deployed with category 0 (E-Mode disabled).
+     */
+    function _ensureEMode(IStrategyCallForwarder callForwarder) internal {
+        if (E_MODE_CATEGORY_ID == 0) return;
+        if (AAVE_POOL.getUserEMode(address(callForwarder)) == E_MODE_CATEGORY_ID) return;
+
+        callForwarder.doCall(
+            address(AAVE_POOL), abi.encodeWithSelector(IAavePool.setUserEMode.selector, E_MODE_CATEGORY_ID)
+        );
     }
 
     // =================================================================================

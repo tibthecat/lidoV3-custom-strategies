@@ -139,6 +139,61 @@ contract AaveLeverageStrategySupplyTest is SetupAaveLeverageStrategy {
         assertEq(debtWeth.borrowAllowance(fwd, address(strategy)), 0, "nothing left standing after the second");
     }
 
+    // =================================================================================
+    // E-MODE
+    // =================================================================================
+
+    /// @dev Opting the forwarder into E-Mode is what makes wstETH/WETH looping viable at all:
+    /// outside the ETH-correlated category the liquidation threshold is far lower, so the same
+    /// health-factor floor permits much less leverage.
+    function test_Supply_OptsForwarderIntoEModeOnFirstUse() public {
+        address fwd = _forwarderOf(alice);
+        assertEq(aavePool.getUserEMode(fwd), 0, "not in E-Mode before the first supply");
+
+        _openBasePosition(alice, 1 ether);
+
+        assertEq(aavePool.getUserEMode(fwd), eModeCategoryId, "forwarder should be opted in");
+    }
+
+    /// @dev Category 0 means "no E-Mode"; the strategy must then never touch the setting.
+    function test_Supply_SkipsEModeWhenCategoryIsZero() public {
+        eModeCategoryId = 0;
+        AaveLeverageStrategy plain = _deployStrategy(false, MIN_HEALTH_FACTOR_WAD);
+
+        address fwd = address(plain.getStrategyCallForwarderAddress(alice));
+
+        vm.prank(alice);
+        plain.supply{value: 1 ether}(address(0), 0, "");
+
+        assertEq(plain.E_MODE_CATEGORY_ID(), 0);
+        assertEq(aavePool.getUserEMode(fwd), 0, "must stay out of E-Mode entirely");
+    }
+
+    /// @dev Why E-Mode is a prerequisite rather than a tuning knob, shown on two forwarders holding
+    /// the same base collateral: inside the ETH-correlated category Aave applies a higher LTV and a
+    /// higher liquidation threshold, and consequently grants strictly more borrowing power against
+    /// the identical position. That extra borrowing power is what the leverage is built out of.
+    function test_Supply_EModeRaisesRiskParametersAndBorrowingPower() public {
+        eModeCategoryId = 0;
+        AaveLeverageStrategy plain = _deployStrategy(false, MIN_HEALTH_FACTOR_WAD);
+        address plainFwd = address(plain.getStrategyCallForwarderAddress(alice));
+
+        vm.prank(alice);
+        plain.supply{value: 4 ether}(address(0), plain.remainingMintingCapacitySharesOf(alice, 4 ether), "");
+
+        _openBasePosition(alice, 4 ether);
+
+        (, uint256 collPlain, uint256 borrowsPlain, uint256 ltPlain, uint256 ltvPlain,) =
+            aavePool.getUserAccountData(plainFwd);
+        (, uint256 collEMode, uint256 borrowsEMode, uint256 ltEMode, uint256 ltvEMode,) =
+            aavePool.getUserAccountData(_forwarderOf(alice));
+
+        assertEq(collPlain, collEMode, "control only holds if both positions are the same size");
+        assertGt(ltvEMode, ltvPlain, "E-Mode must raise the loan-to-value ceiling");
+        assertGt(ltEMode, ltPlain, "E-Mode must raise the liquidation threshold");
+        assertGt(borrowsEMode, borrowsPlain, "and therefore grant more borrowing power");
+    }
+
     /// @dev Base collateral and leverage can be opened in a single call.
     function test_Supply_BaseAndLeverageInOneCall() public {
         uint256 baseMint = _mintableFor(alice, 4 ether);

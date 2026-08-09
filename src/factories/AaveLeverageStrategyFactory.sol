@@ -18,12 +18,26 @@ contract AaveLeverageStrategyFactory is IStrategyFactory {
     ISwapAdapter public immutable SWAP_ADAPTER;
     address public immutable STRATEGY_CALL_FORWARDER_IMPLEMENTATION;
 
-    constructor(address aavePool_, address aToken_, address weth_, address debtWeth_, address swapAdapter_) {
+    /// @dev Which Aave efficiency-mode category the deployed strategies opt their forwarders into,
+    /// or 0 for none. A property of the target market rather than of an individual pool — Core and
+    /// Prime number their categories independently — so it sits here alongside the other
+    /// market-level addresses rather than in per-deployment `deployBytes`.
+    uint8 public immutable E_MODE_CATEGORY_ID;
+
+    constructor(
+        address aavePool_,
+        address aToken_,
+        address weth_,
+        address debtWeth_,
+        address swapAdapter_,
+        uint8 eModeCategoryId_
+    ) {
         AAVE_POOL = IAavePool(aavePool_);
         A_TOKEN = aToken_;
         WETH = weth_;
         DEBT_WETH = debtWeth_;
         SWAP_ADAPTER = ISwapAdapter(swapAdapter_);
+        E_MODE_CATEGORY_ID = eModeCategoryId_;
         STRATEGY_CALL_FORWARDER_IMPLEMENTATION = address(new StrategyCallForwarder());
     }
 
@@ -44,7 +58,8 @@ contract AaveLeverageStrategyFactory is IStrategyFactory {
                     debtWeth: DEBT_WETH,
                     swapAdapter: SWAP_ADAPTER,
                     allowListEnabled: allowListEnabled,
-                    minHealthFactorWad: minHealthFactorWad
+                    minHealthFactorWad: minHealthFactorWad,
+                    eModeCategoryId: E_MODE_CATEGORY_ID
                 })
             )
         );

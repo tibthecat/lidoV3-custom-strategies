@@ -54,6 +54,11 @@ abstract contract SetupAaveLeverageStrategy is Test {
     address public bob;
     address public liquidityProvider;
 
+    /// @dev E-Mode category the strategies under test opt their forwarders into. Defaults to the
+    /// mock's ETH-correlated category; set to 0 before calling _deployStrategy to build one with
+    /// E-Mode disabled, which is how the leverage-ceiling difference gets exercised.
+    uint8 public eModeCategoryId;
+
     uint256 public constant INITIAL_DEPOSIT = 1 ether;
     uint256 public constant RESERVE_RATIO_GAP_BP = 5_00; // 5%
     uint256 public constant MIN_HEALTH_FACTOR_WAD = 1.05e18;
@@ -104,6 +109,7 @@ abstract contract SetupAaveLeverageStrategy is Test {
         aToken = aavePool.A_WSTETH();
         debtWeth = aavePool.DEBT_WETH();
         swapAdapter = new MockSwapAdapter(address(weth), address(wsteth), WSTETH_PRICE_IN_WETH_RAY);
+        eModeCategoryId = aavePool.E_MODE_CATEGORY_ID();
 
         _seedLiquidity();
 
@@ -154,7 +160,8 @@ abstract contract SetupAaveLeverageStrategy is Test {
             debtWeth: address(debtWeth),
             swapAdapter: ISwapAdapter(address(swapAdapter)),
             allowListEnabled: allowListEnabled,
-            minHealthFactorWad: minHealthFactorWad
+            minHealthFactorWad: minHealthFactorWad,
+            eModeCategoryId: eModeCategoryId
         });
     }
 

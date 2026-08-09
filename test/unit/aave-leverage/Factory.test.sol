@@ -12,7 +12,7 @@ contract AaveLeverageStrategyFactoryTest is SetupAaveLeverageStrategy {
     function setUp() public override {
         super.setUp();
         factory = new AaveLeverageStrategyFactory(
-            address(aavePool), address(aToken), address(weth), address(debtWeth), address(swapAdapter)
+            address(aavePool), address(aToken), address(weth), address(debtWeth), address(swapAdapter), eModeCategoryId
         );
     }
 
@@ -22,6 +22,7 @@ contract AaveLeverageStrategyFactoryTest is SetupAaveLeverageStrategy {
         assertEq(factory.WETH(), address(weth));
         assertEq(factory.DEBT_WETH(), address(debtWeth));
         assertEq(address(factory.SWAP_ADAPTER()), address(swapAdapter));
+        assertEq(factory.E_MODE_CATEGORY_ID(), eModeCategoryId);
         assertEq(factory.STRATEGY_ID(), keccak256("strategy.aave-leverage.v1"));
     }
 
@@ -52,6 +53,7 @@ contract AaveLeverageStrategyFactoryTest is SetupAaveLeverageStrategy {
         assertEq(address(deployed.SWAP_ADAPTER()), address(swapAdapter));
         assertEq(address(deployed.WSTETH()), address(wsteth));
         assertEq(deployed.MIN_HEALTH_FACTOR_WAD(), MIN_HEALTH_FACTOR_WAD);
+        assertEq(deployed.E_MODE_CATEGORY_ID(), eModeCategoryId);
         assertFalse(deployed.ALLOW_LIST_ENABLED());
     }
 

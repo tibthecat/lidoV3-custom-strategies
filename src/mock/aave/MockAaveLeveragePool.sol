@@ -38,12 +38,21 @@ contract MockAaveLeveragePool {
     error FlashLoanCallbackFailed();
     error HealthFactorTooLow(address user, uint256 healthFactor);
     error BorrowExceedsLtv(address user, uint256 debtBase, uint256 maxBorrowBase);
+    error UnknownEModeCategory(uint8 categoryId);
 
     uint256 public constant VARIABLE_RATE_MODE = 2;
 
     /// @dev bps, approximating wstETH/WETH's real Aave mainnet risk params at time of writing.
     uint256 public constant LTV_BPS = 7850;
     uint256 public constant LIQUIDATION_THRESHOLD_BPS = 8250;
+
+    /// @dev The single efficiency-mode category this mock knows about, standing in for a real
+    /// market's ETH-correlated category. The gap between these and the default numbers above is
+    /// the whole point of E-Mode: the same health-factor floor permits substantially more leverage
+    /// inside the category, which is why wstETH/WETH looping is only viable there.
+    uint8 public constant E_MODE_CATEGORY_ID = 1;
+    uint256 public constant E_MODE_LTV_BPS = 9300;
+    uint256 public constant E_MODE_LIQUIDATION_THRESHOLD_BPS = 9500;
 
     /// @dev Notional wstETH -> WETH price, 1e27 fixed point (Aave "ray"). ~1.15 approximates
     /// wstETH's stETH-accrual premium over ETH at time of writing; a real deployment reads this
@@ -60,6 +69,8 @@ contract MockAaveLeveragePool {
     IERC20 public immutable WETH;
     MockAToken public immutable A_WSTETH;
     MockVariableDebtToken public immutable DEBT_WETH;
+
+    mapping(address user => uint256 categoryId) internal _userEMode;
 
     constructor(address wsteth_, address weth_) {
         WSTETH = IERC20(wsteth_);
@@ -142,6 +153,24 @@ contract MockAaveLeveragePool {
     }
 
     // =================================================================================
+    // E-MODE
+    // =================================================================================
+
+    /// @dev Real Aave also rejects a switch that would leave the caller unhealthy or strand debt
+    /// outside the category. Only the leaving-unhealthy case is modelled here, since this mock has
+    /// a single borrowable reserve and it belongs to the category.
+    function setUserEMode(uint8 categoryId) external {
+        if (categoryId != 0 && categoryId != E_MODE_CATEGORY_ID) revert UnknownEModeCategory(categoryId);
+
+        _userEMode[msg.sender] = categoryId;
+        _checkHealthFactor(msg.sender);
+    }
+
+    function getUserEMode(address user) external view returns (uint256) {
+        return _userEMode[user];
+    }
+
+    // =================================================================================
     // FLASH LOAN
     // =================================================================================
 
@@ -199,10 +228,10 @@ contract MockAaveLeveragePool {
         totalCollateralBase = _collateralBase(user);
         totalDebtBase = DEBT_WETH.balanceOf(user);
 
-        ltv = LTV_BPS;
-        currentLiquidationThreshold = LIQUIDATION_THRESHOLD_BPS;
+        ltv = _ltvBps(user);
+        currentLiquidationThreshold = _liquidationThresholdBps(user);
 
-        uint256 maxBorrowBase = (totalCollateralBase * LTV_BPS) / 10_000;
+        uint256 maxBorrowBase = (totalCollateralBase * ltv) / 10_000;
         availableBorrowsBase = maxBorrowBase > totalDebtBase ? maxBorrowBase - totalDebtBase : 0;
 
         healthFactor = _healthFactor(user);
@@ -226,12 +255,22 @@ contract MockAaveLeveragePool {
         return (A_WSTETH.balanceOf(user) * WSTETH_PRICE_IN_WETH_RAY) / 1e27;
     }
 
+    /// @dev Risk parameters depend on whether the user is opted into E-Mode, which is the entire
+    /// reason the strategy bothers calling setUserEMode.
+    function _ltvBps(address user) internal view returns (uint256) {
+        return _userEMode[user] == E_MODE_CATEGORY_ID ? E_MODE_LTV_BPS : LTV_BPS;
+    }
+
+    function _liquidationThresholdBps(address user) internal view returns (uint256) {
+        return _userEMode[user] == E_MODE_CATEGORY_ID ? E_MODE_LIQUIDATION_THRESHOLD_BPS : LIQUIDATION_THRESHOLD_BPS;
+    }
+
     /// @dev 1e18-scaled, type(uint256).max when the user has no debt — same convention as Aave.
     function _healthFactor(address user) internal view returns (uint256) {
         uint256 debtBase = DEBT_WETH.balanceOf(user);
         if (debtBase == 0) return type(uint256).max;
 
-        return (_collateralBase(user) * LIQUIDATION_THRESHOLD_BPS * 1e18) / (10_000 * debtBase);
+        return (_collateralBase(user) * _liquidationThresholdBps(user) * 1e18) / (10_000 * debtBase);
     }
 
     /// @dev Applied after anything that reduces a user's collateral (withdraw, aToken transfer).
@@ -248,7 +287,7 @@ contract MockAaveLeveragePool {
         uint256 debtBase = DEBT_WETH.balanceOf(user);
         if (debtBase == 0) return;
 
-        uint256 maxBorrowBase = (_collateralBase(user) * LTV_BPS) / 10_000;
+        uint256 maxBorrowBase = (_collateralBase(user) * _ltvBps(user)) / 10_000;
         if (debtBase > maxBorrowBase) revert BorrowExceedsLtv(user, debtBase, maxBorrowBase);
     }
 

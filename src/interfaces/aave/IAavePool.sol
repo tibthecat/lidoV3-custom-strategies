@@ -46,6 +46,21 @@ interface IAavePool {
     function setUserUseReserveAsCollateral(address asset, bool useAsCollateral) external;
 
     /**
+     * @notice Opts the caller into an efficiency-mode category, or out of it with `categoryId == 0`.
+     * @dev E-Mode raises LTV and the liquidation threshold for assets inside the category, at the
+     * cost of restricting borrowing to that category's assets. wstETH-collateral/WETH-debt looping
+     * is only viable inside the ETH-correlated category — outside it the liquidation threshold is
+     * far lower and the achievable leverage collapses. Reverts if the resulting position would be
+     * unhealthy or holds debt outside the category, so it is set before any debt exists.
+     */
+    function setUserEMode(uint8 categoryId) external;
+
+    /**
+     * @notice The efficiency-mode category `user` is currently opted into; 0 means none.
+     */
+    function getUserEMode(address user) external view returns (uint256);
+
+    /**
      * @notice Aggregated account data across all reserves, denominated in the pool's base currency
      * (USD, 8 decimals, on mainnet).
      * @return totalCollateralBase Total collateral value.
