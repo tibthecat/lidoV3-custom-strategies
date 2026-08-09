@@ -145,7 +145,7 @@ contract AaveLeverageStrategy is
 
     // keccak256(abi.encode(uint256(keccak256("pool.storage.AaveLeverageStrategy")) - 1)) & ~bytes32(uint256(0xff))
     bytes32 private constant AAVE_LEVERAGE_STRATEGY_STORAGE_LOCATION =
-        0x4f2a1c6d8e0b3a5c7f9d1e3b5a7c9e0f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e00;
+        0x8f6fdaed64fb2211c993128b56c2907d045a969979eb8b7a00ae2863ec742000;
 
     function _getStorage() internal pure returns (AaveLeverageStrategyStorage storage $) {
         assembly {

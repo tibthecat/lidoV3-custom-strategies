@@ -36,7 +36,6 @@ contract MockAaveLeveragePool {
     error UnsupportedAsset(address asset);
     error InsufficientLiquidity(uint256 available, uint256 requested);
     error FlashLoanCallbackFailed();
-    error FlashLoanNotRepaid(uint256 owed, uint256 received);
 
     uint256 public constant VARIABLE_RATE_MODE = 2;
 
@@ -147,7 +146,6 @@ contract MockAaveLeveragePool {
         if (available < amount) revert InsufficientLiquidity(available, amount);
 
         uint256 premium = (amount * FLASHLOAN_PREMIUM_TOTAL) / 10_000;
-        uint256 balanceBefore = WETH.balanceOf(address(this));
 
         WETH.safeTransfer(receiverAddress, amount);
 
@@ -155,12 +153,13 @@ contract MockAaveLeveragePool {
             .executeOperation(address(WETH), amount, premium, msg.sender, params);
         if (!ok) revert FlashLoanCallbackFailed();
 
+        // Pulling amount + premium back is the repayment check, exactly as in real Aave v3
+        // (FlashLoanLogic._handleFlashLoanRepayment): it reverts on insufficient balance or
+        // allowance. Deliberately no before/after reserve-balance invariant on top of it — the
+        // callback is *expected* to borrow WETH from this same reserve to fund the repayment
+        // (that is precisely how AaveLeverageStrategy builds leverage), which legitimately leaves
+        // the reserve lower than it started. Real Aave imposes no such invariant either.
         WETH.safeTransferFrom(receiverAddress, address(this), amount + premium);
-
-        uint256 balanceAfter = WETH.balanceOf(address(this));
-        if (balanceAfter < balanceBefore + premium) {
-            revert FlashLoanNotRepaid(balanceBefore + premium, balanceAfter);
-        }
     }
 
     // =================================================================================

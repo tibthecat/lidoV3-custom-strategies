@@ -111,8 +111,8 @@ config structs — mismatches cause the hash lookup to fail with `InvalidConfigu
 
 ### Strategy pattern (`src/strategy/`, `src/interfaces/IStrategy.sol`)
 
-Strategies (`AaveStrategy`, `MellowStrategy`, `GGVStrategy`) implement `IStrategy` and are deployed via an
-`IStrategyFactory` passed into `Factory.createPoolStart`. Each strategy inherits
+Strategies (`AaveStrategy`, `AaveLeverageStrategy`, `MellowStrategy`, `GGVStrategy`) implement `IStrategy`
+and are deployed via an `IStrategyFactory` passed into `Factory.createPoolStart`. Each strategy inherits
 `StrategyCallForwarderRegistry` (`src/strategy/StrategyCallForwarderRegistry.sol`), which lazily deploys a
 per-user `StrategyCallForwarder` proxy (`src/strategy/StrategyCallForwarder.sol`) — a minimal
 `Ownable`+`ReentrancyGuard` contract whose only job is `doCall`/`doCallWithValue`/`sendValue` on behalf of
@@ -126,6 +126,15 @@ admin controls, and `initialize(admin, pauser)` is called once by `Factory` thro
 implementation, including the design-decision comments explaining synchronous-vs-async exit handling
 (Aave is sync; Mellow/GGV are async via redeem queues) — match that reasoning rather than re-deriving it
 when writing a new strategy's `requestExitByWsteth`/`finalizeRequestExit`.
+
+`AaveLeverageStrategy` extends that shape with a flash-loan leveraged loop: `supply`'s `params` optionally
+carry `(flashBorrowWeth, wstethToMint)` to build leverage, and `requestExitByWsteth`'s `_params` carry
+`(flashBorrowWethForRepay, wstethToSwapForRepay, minWethOutFromSwap)` to unwind it. The build leg mints
+natively through the pool (`depositETH` + `mintWsteth`); only the unwind leg swaps, via a pluggable
+`ISwapAdapter`, because Lido unstaking cannot settle inside one transaction. It borrows on the forwarder's
+behalf through Aave credit delegation (granted lazily on first leveraged supply) and gates every
+leverage-changing call on a post-hoc `MIN_HEALTH_FACTOR_WAD` check — read the contract-level NatSpec before
+changing any of it.
 
 ### Proxies
 
@@ -143,14 +152,29 @@ Dashboard, WithdrawalQueue = WITHDRAW on Dashboard).
 ## Test layout
 
 - `test/unit/` — no external env needed, organized by component (`stv-pool/`, `stv-steth-pool/`,
-  `withdrawal-queue/`, `allow-list/`, `aave/`, `mellow/`, `ggv/`, `distributor/`). Run via `just test-unit`.
+  `withdrawal-queue/`, `allow-list/`, `aave/`, `aave-leverage/`, `mellow/`, `ggv/`, `distributor/`). Run
+  via `just test-unit`.
 - `test/integration/` — forked-chain tests requiring `RPC_URL`/`CORE_LOCATOR_ADDRESS`, one file per
   end-to-end flow (factory deployment, dashboard roles, disconnect, timelock upgrade, etc).
-- `test/mocks/` — mocks for Lido core contracts (`MockDashboard`, `MockVaultHub`, `MockStakingVault`, ...)
-  used by unit tests instead of a forked chain.
+- `test/mocks/` — mocks for Lido core contracts (`MockDashboard`, `MockVaultHub`, `MockStakingVault`,
+  `MockWETH`, ...) used by unit tests instead of a forked chain.
 - `test/utils/` — shared test harnesses, notably `CoreHarness.sol` (spins up a mock Lido core) and
   `*PoolHarness.sol` (per-pool-type test scaffolding).
 - `test/solvency/` — invariant/solvency-style tests (currently Mellow).
+
+The two Aave strategies are covered at both levels. Unit tests build on a shared per-directory harness —
+`test/unit/aave/SetupAaveStrategy.sol` (MockDashboard-backed `StvStETHPool` + `MockAavePool`) and
+`test/unit/aave-leverage/SetupAaveLeverageStrategy.sol` (adds `MockAaveLeveragePool`, `MockWETH`,
+`MockVariableDebtToken` and `MockSwapAdapter`, with WETH liquidity seeded into both the Aave mock and the
+swap adapter so flash loans and unwind swaps actually settle). Add new cases by extending those setups
+rather than re-wiring mocks per file. On top of that, `test/integration/aave-mock.test.sol` runs the same
+flows on any fork with a real Lido core, and `test/integration/aave.test.sol` runs them against the real
+Aave v3 market on a mainnet fork.
+
+One Foundry footgun bites repeatedly in these tests: `vm.prank` is consumed by the *next* external call,
+so reading a role constant or a view (`strategy.SUPPLY_PAUSE_ROLE()`, `_mintableFor(...)`) inline in a
+pranked statement's arguments silently spends the prank, and the call under test runs as the test contract.
+The same applies to `vm.expectRevert`. Hoist such reads into a local before pranking.
 
 `foundry.toml`'s `[profile.lint]` excludes `mixed-case-variable`/`mixed-case-function`/`pascal-case-struct`
 lints — this codebase intentionally uses `SCREAMING_CASE` for immutables/constants (e.g. `POOL`, `WSTETH`,

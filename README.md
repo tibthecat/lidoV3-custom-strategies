@@ -211,6 +211,20 @@ just -E .env.hoodi.local test-integration "stv-pool.test.sol"
 > chain conditions. Use a current Foundry (`foundryup`); CI already does. On Windows, a stale
 > global toolchain is a common culprit — run under WSL with an up-to-date Foundry instead.
 
+#### Testing the Aave strategies
+
+Both Aave strategies have unit coverage that needs no RPC at all, run as part of `just test-unit`:
+
+```bash
+FOUNDRY_PROFILE=test forge test --match-path 'test/unit/aave/*' -vvv           # AaveStrategy
+FOUNDRY_PROFILE=test forge test --match-path 'test/unit/aave-leverage/*' -vvv  # AaveLeverageStrategy
+```
+
+These run against `MockDashboard` plus the Aave mocks in `src/mock/aave/`, and cover constructor and
+factory wiring, supply/pause/allowlist gating, the exit request/finalize lifecycle, and — for the
+leverage strategy — flash-loan leverage build and unwind, the health-factor floor, flash-loan callback
+authorization, and the reentrancy guard.
+
 #### Running the Aave strategy against a Hoodi fork
 
 `test/integration/aave-mock.test.sol` exercises `AaveStrategy` against a mock Aave pool (no real
