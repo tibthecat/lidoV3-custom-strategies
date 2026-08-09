@@ -24,6 +24,26 @@ POSIX shell, and a stale Windows-global Foundry mis-executes forked Pectra state
 integration-test reverts (`NotActivated`, empty-data reverts on Lido's Aragon proxies) that look like real
 failures but aren't. See [README.md](README.md#prerequisites).
 
+### Invoking WSL from a Windows shell (agents, CI-on-Windows, IDE tasks)
+
+`forge` is **not** on the Windows `PATH` — it lives inside WSL at `~/.foundry/bin`. `foundryup` adds that
+directory in `~/.bashrc`, which only *interactive* shells source, so `wsl bash -c '…'` and `wsl bash -lc '…'`
+both come up empty and make Foundry look uninstalled. Export the path explicitly instead:
+
+```bash
+wsl -e bash -c 'export PATH=$HOME/.foundry/bin:$PATH; cd /mnt/e/path/to/repo; just test-unit'
+```
+
+Three gotchas when driving this from PowerShell:
+
+- The repo lives on a Windows drive, so the WSL path is `/mnt/<drive-letter>/…` with a lowercase letter
+  (`E:\dev\…` → `/mnt/e/dev/…`).
+- `just` may resolve to a different binary in login vs. interactive shells (`~/.local/bin/just` vs
+  `/usr/bin/just`); adding `$HOME/.local/bin` to `PATH` alongside `.foundry/bin` keeps it deterministic.
+- Prefix the command with `set -f` whenever an argument contains a glob. Bash expands
+  `--match-path test/unit/aave-leverage/*` into a list of files before `forge` ever sees it, and `forge`
+  then rejects the extra arguments. Quoting is unreliable here because the outer shell strips a layer.
+
 ## Commands
 
 Build:

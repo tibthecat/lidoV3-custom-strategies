@@ -19,6 +19,9 @@ Notes:
 - **Windows: use WSL2.** The `just` recipes assume a POSIX shell plus `bash`/`jq`/`date`/`sed`, and a stale
   Windows-global Foundry is a known source of spurious fork-test failures (see
   [Testing](#testing)). Run the whole workflow inside WSL with its own `foundryup`-installed Foundry.
+  Driving WSL from a Windows shell needs `export PATH=$HOME/.foundry/bin:$PATH` first — `foundryup` puts
+  that on the path via `~/.bashrc`, which non-interactive shells never read, so `forge` otherwise looks
+  uninstalled. See [CLAUDE.md](CLAUDE.md#invoking-wsl-from-a-windows-shell-agents-ci-on-windows-ide-tasks).
 - Foundry's `solc` 0.8.30 (pinned in `foundry.toml`) is downloaded automatically on first build — no
   separate install.
 - `just` itself needs no Rust unless you install it via `cargo install just@1.43.1` (what CI does); the
