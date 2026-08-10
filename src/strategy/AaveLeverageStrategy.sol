@@ -3,6 +3,7 @@ pragma solidity 0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import {AllowList} from "src/AllowList.sol";
 import {StvStETHPool} from "src/StvStETHPool.sol";
@@ -180,6 +181,7 @@ contract AaveLeverageStrategy is
     error CollateralExceedsWithdrawAmount(uint256 wstethToSwapForRepay, uint256 collateralToWithdraw);
     error Reentrant();
     error UnexpectedETH(address sender);
+    error SlippageTooHigh(uint256 maxSlippageBps);
 
     // ================================================================================
     // EVENTS
@@ -628,10 +630,84 @@ contract AaveLeverageStrategy is
 
     /// @notice Current Aave health factor (1e18-scaled) of the user's forwarder. type(uint256).max
     /// if the forwarder has no debt. This contract holds no price oracle of its own — callers
-    /// wanting net wstETH exposure (gross collateral minus debt, converted to wstETH terms) must
-    /// combine wstethOf/debtWethOf with a price they trust themselves.
+    /// wanting net wstETH exposure (gross collateral minus debt, converted to wstETH terms) can
+    /// pass their own price to netWstethOf below.
     function healthFactorOf(address _user) external view returns (uint256 healthFactor) {
         (,,,,, healthFactor) = AAVE_POOL.getUserAccountData(address(getStrategyCallForwarderAddress(_user)));
+    }
+
+    /// @notice The user's net wstETH exposure: gross aWstETH collateral minus outstanding WETH debt
+    /// converted to wstETH terms at a caller-supplied price. This is the netting counterpart to the
+    /// deliberately-gross wstethOf — the strategy holds no price oracle of its own (see design note
+    /// #1 and #4 in the contract NatSpec), so the WETH/wstETH price is a parameter, not read from a
+    /// feed this contract trusts. A keeper or front-end supplies the price it prices the position at.
+    /// @param _user The position owner.
+    /// @param _wethPerWstethWad WETH value of one wstETH, 1e18-scaled (e.g. ~1.15e18). Must be nonzero.
+    /// @return netWsteth Gross collateral minus debt-in-wstETH, floored at zero (an underwater
+    /// position — debt worth more than collateral at this price — reports 0, not a negative number).
+    /// The debt leg is rounded up so the figure never overstates what the user could actually reclaim.
+    function netWstethOf(address _user, uint256 _wethPerWstethWad) external view returns (uint256 netWsteth) {
+        if (_wethPerWstethWad == 0) revert ZeroArgument("_wethPerWstethWad");
+
+        address forwarder = address(getStrategyCallForwarderAddress(_user));
+        uint256 grossWsteth = A_WSTETH.balanceOf(forwarder);
+        uint256 debtWeth = DEBT_WETH.balanceOf(forwarder);
+
+        uint256 debtInWsteth = Math.mulDiv(debtWeth, 1e18, _wethPerWstethWad, Math.Rounding.Ceil);
+        netWsteth = grossWsteth > debtInWsteth ? grossWsteth - debtInWsteth : 0;
+    }
+
+    /// @notice Sizes the swap leg of a leveraged unwind, removing the off-chain math a caller would
+    /// otherwise have to do by hand to fill requestExitByWsteth's params. Given how much WETH debt
+    /// you intend to flash-borrow and repay, returns how much wstETH to swap back to WETH to close
+    /// that flash loan, plus the minimum WETH the swap must return.
+    ///
+    /// @dev Pure function of its arguments (it reads only Aave's flash-loan premium) — it does not
+    /// look at the user's position, so it works for a partial or full unwind alike. For a full
+    /// unwind, pass debtWethOf(user) as _flashBorrowWethForRepay. As with every other amount this
+    /// strategy consumes, the price is caller-supplied rather than oracle-read (design note #1); the
+    /// returned numbers are only as good as the price and slippage the caller feeds in.
+    ///
+    /// The caller then invokes:
+    ///   requestExitByWsteth(
+    ///       collateralToWithdraw,
+    ///       abi.encode(_flashBorrowWethForRepay, wstethToSwapForRepay, minWethOutFromSwap)
+    ///   )
+    /// choosing collateralToWithdraw (>= wstethToSwapForRepay) themselves as their deleverage size.
+    ///
+    /// @param _flashBorrowWethForRepay WETH to flash-borrow and repay. Zero returns zeros (the plain
+    /// no-swap withdraw path).
+    /// @param _wethPerWstethWad WETH value of one wstETH, 1e18-scaled. Must be nonzero.
+    /// @param _maxSlippageBps Total expected cost of the swap in bps — the DEX/adapter fee plus
+    /// market impact. wstethToSwapForRepay is grossed up by this so the swap still clears the flash
+    /// loan at the worst tolerated execution; set it too low and the swap reverts on its own slippage
+    /// floor rather than settling badly. Must be < 100% (10_000 bps).
+    /// @return wstethToSwapForRepay wstETH to swap to WETH, rounded up to cover the flash-loan debt
+    /// plus its premium even at _maxSlippageBps worse execution than _wethPerWstethWad.
+    /// @return minWethOutFromSwap Slippage floor for the swap: exactly the flash loan owed
+    /// (borrow + premium), which is the least WETH the unwind must recover to stay whole.
+    function previewUnwind(uint256 _flashBorrowWethForRepay, uint256 _wethPerWstethWad, uint256 _maxSlippageBps)
+        external
+        view
+        returns (uint256 wstethToSwapForRepay, uint256 minWethOutFromSwap)
+    {
+        if (_wethPerWstethWad == 0) revert ZeroArgument("_wethPerWstethWad");
+        if (_maxSlippageBps >= BPS_DENOMINATOR) revert SlippageTooHigh(_maxSlippageBps);
+        if (_flashBorrowWethForRepay == 0) return (0, 0);
+
+        // Match Aave's own flooring of the premium so `owed` equals what the pool will pull back.
+        uint256 premium = (_flashBorrowWethForRepay * AAVE_POOL.FLASHLOAN_PREMIUM_TOTAL()) / BPS_DENOMINATOR;
+        uint256 owed = _flashBorrowWethForRepay + premium;
+        minWethOutFromSwap = owed;
+
+        // Effective price the swap is assumed to realize after slippage; flooring it is the
+        // conservative direction (a lower assumed price demands more wstETH in, never less).
+        uint256 effectivePriceWad = (_wethPerWstethWad * (BPS_DENOMINATOR - _maxSlippageBps)) / BPS_DENOMINATOR;
+        if (effectivePriceWad == 0) revert ZeroArgument("_wethPerWstethWad");
+
+        // wstETH whose WETH value at the effective price is at least `owed`. Rounded up so we never
+        // swap fractionally too little to close the loan.
+        wstethToSwapForRepay = Math.mulDiv(owed, 1e18, effectivePriceWad, Math.Rounding.Ceil);
     }
 
     function stvOf(address _user) external view returns (uint256 stv) {
