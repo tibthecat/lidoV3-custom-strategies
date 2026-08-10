@@ -114,8 +114,24 @@ repay-before-release reorder in `d51ae50` was solving a real problem, not a fixt
    (`test_RequestExit_UnwindSweepsOverRecoveredWethToForwarder`).
 3. **A production `ISwapAdapter`** — only `MockSwapAdapter` exists (fixed rate, test-only). Required
    before any deployment and the largest new audit surface. Needs real slippage/MEV protection.
-4. **Deploy scripts + config** — an `AaveLeverageStrategyFactory` counterpart to
-   `script/DeployAaveStrategyFactory.s.sol` and `config/hoodi-aave.json`.
+4. **Deploy scripts + config** — ✅ DONE (2026-08-10, commit `7b8cf97`). The
+   `AaveLeverageStrategyFactory` contract already existed; what was missing was the way to deploy
+   it and a pool using it. Added, mirroring the plain-Aave path:
+   - [DeployAaveLeverageStrategyFactory.s.sol](../script/DeployAaveLeverageStrategyFactory.s.sol) —
+     deploys the factory from its market-level immutables (Aave pool, aToken, WETH, debt-WETH, swap
+     adapter, E-Mode category via `AAVE_EMODE_CATEGORY_ID`, default 1), records
+     `aaveLeverageStrategyFactory` into the pool-factory JSON, carrying forward the base factories
+     plus the mellow and plain-aave entries.
+   - [DeployAaveLeverageStrategy.s.sol](../script/DeployAaveLeverageStrategy.s.sol) — two-phase
+     start/finish pool deploy. Differs from `DeployAaveStrategy` only in the strategy `deployBytes`:
+     `(bool allowListEnabled, uint256 minHealthFactorWad)`. Validates the floor exceeds 1e18,
+     matching the strategy's constructor guard. Env: `AAVE_LEVERAGE_POOL_PARAMS_JSON`, `DEPLOY_MODE`.
+   - [config/hoodi-aave-leverage.json](../config/hoodi-aave-leverage.json) — params template;
+     `strategyFactory` is the zero placeholder, fill from the factory deploy output.
+   - `justfile`: `deploy-aave-leverage-strategy-factory` + `deploy-aave-leverage-pool[-start|-finish]`.
+   - **Not yet run on-chain.** Scripts compile and are fmt-clean; not exercised against a live
+     factory (needs a deployed `Factory` + a real/mock Aave market + swap adapter address). The
+     swap-adapter address in particular waits on item 3.
 5. **Patient unwind** — deliberately shelved, see below.
 
 ## 7. Open questions
