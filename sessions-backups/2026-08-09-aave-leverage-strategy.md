@@ -88,14 +88,26 @@ repay-before-release reorder in `d51ae50` was solving a real problem, not a fixt
 
 ## 6. Then: the remaining work, in order
 
-1. **`previewUnwind` / `netWstethOf`** — the strategy currently cannot be driven without off-chain
-   math the caller gets no help with. `requestExitByWsteth`'s `params` is
-   `(flashBorrowWethForRepay, wstethToSwapForRepay, minWethOutFromSwap)`; all three depend on a live
-   price the contract deliberately refuses to read (design note #1). `netWstethOf(user, priceWad)`
-   is the decision-4 counterpart to the gross `wstethOf`.
+1. **`previewUnwind` / `netWstethOf`** — ✅ DONE (2026-08-10, commit `3e758a9`). Both views added to
+   [AaveLeverageStrategy.sol](../src/strategy/AaveLeverageStrategy.sol) with unit coverage in
+   [Views.test.sol](../test/unit/aave-leverage/Views.test.sol).
+   - `netWstethOf(user, wethPerWstethWad)` — gross collateral minus debt-in-wstETH, floored at zero,
+     debt leg rounded up. Price is a caller-supplied param (design notes 1 & 4), not oracle-read.
+   - `previewUnwind(flashBorrowWethForRepay, wethPerWstethWad, maxSlippageBps)` → returns
+     `(wstethToSwapForRepay, minWethOutFromSwap)`. **Scope decision:** it sizes only the *swap leg*,
+     taking the repay amount as an input rather than computing the whole unwind from position state.
+     Rationale: how much debt to clear and how much collateral to pull are the user's risk choices;
+     the genuinely-hard, error-prone bit is converting a repay amount → swap size + floor at a given
+     price/slippage, and that is what the helper removes. `maxSlippageBps` means *total* swap cost
+     (DEX/adapter fee + market impact); `minWethOutFromSwap` is exactly the flash-loan owed. Pass
+     `debtWethOf(user)` for a full unwind. A test drives a real full unwind from its output alone.
+   - **Note for item 2 below:** because the swap is exact-input and sized for worst-case slippage,
+     previewUnwind's recommended params *intentionally over-recover WETH* on good execution — so the
+     WETH-sweep gap is now the natural next thing to close.
 2. **WETH sweep** — over-borrowing on the unwind strands WETH in the strategy. Only leftover wstETH
    is swept today ([AaveLeverageStrategy.sol](../src/strategy/AaveLeverageStrategy.sol), end of
-   `requestExitByWsteth`). Use `repay`'s return value. Small.
+   `requestExitByWsteth`). Use `repay`'s return value. Small. **More relevant now** that
+   previewUnwind (item 1) deliberately sizes swaps to over-recover WETH — see its note above.
 3. **A production `ISwapAdapter`** — only `MockSwapAdapter` exists (fixed rate, test-only). Required
    before any deployment and the largest new audit surface. Needs real slippage/MEV protection.
 4. **Deploy scripts + config** — an `AaveLeverageStrategyFactory` counterpart to
