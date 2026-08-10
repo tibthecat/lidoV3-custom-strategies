@@ -119,6 +119,35 @@ deploy-aave-pool FACTORY_ADDRESS AAVE_POOL_PARAMS_JSON:
   just deploy-aave-pool-start {{FACTORY_ADDRESS}} {{AAVE_POOL_PARAMS_JSON}} "$INTERMEDIATE_JSON"
   just deploy-aave-pool-finish {{FACTORY_ADDRESS}} "$INTERMEDIATE_JSON"
 
+deploy-aave-leverage-strategy-factory AAVE_POOL A_TOKEN WETH DEBT_WETH SWAP_ADAPTER EMODE_CATEGORY_ID='1':
+  AAVE_POOL={{AAVE_POOL}} \
+  A_TOKEN={{A_TOKEN}} \
+  WETH={{WETH}} \
+  DEBT_WETH={{DEBT_WETH}} \
+  SWAP_ADAPTER={{SWAP_ADAPTER}} \
+  AAVE_EMODE_CATEGORY_ID={{EMODE_CATEGORY_ID}} \
+  forge script script/DeployAaveLeverageStrategyFactory.s.sol:DeployAaveLeverageStrategyFactory $(just _script-flags {{env('RPC_URL')}} {{env('DEPLOYER')}} {{env('PRIVATE_KEY')}}) --sig 'run()'
+
+deploy-aave-leverage-pool-start FACTORY_ADDRESS AAVE_LEVERAGE_POOL_PARAMS_JSON INTERMEDIATE_JSON:
+  DEPLOY_MODE=start \
+  INTERMEDIATE_JSON={{INTERMEDIATE_JSON}} \
+  AAVE_LEVERAGE_POOL_PARAMS_JSON={{AAVE_LEVERAGE_POOL_PARAMS_JSON}} \
+  FACTORY_ADDRESS={{FACTORY_ADDRESS}} \
+  forge script script/DeployAaveLeverageStrategy.s.sol:DeployAaveLeverageStrategy $(just _script-flags {{env('RPC_URL')}} {{env('DEPLOYER')}} {{env('PRIVATE_KEY')}}) --gas-estimate-multiplier 110 -v --sig 'run()'
+
+deploy-aave-leverage-pool-finish FACTORY_ADDRESS INTERMEDIATE_JSON:
+  DEPLOY_MODE=finish \
+  INTERMEDIATE_JSON={{INTERMEDIATE_JSON}} \
+  FACTORY_ADDRESS={{FACTORY_ADDRESS}} \
+  forge script script/DeployAaveLeverageStrategy.s.sol:DeployAaveLeverageStrategy $(just _script-flags {{env('RPC_URL')}} {{env('DEPLOYER')}} {{env('PRIVATE_KEY')}}) --gas-estimate-multiplier 110 -v --sig 'run()'
+
+deploy-aave-leverage-pool FACTORY_ADDRESS AAVE_LEVERAGE_POOL_PARAMS_JSON:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  INTERMEDIATE_JSON="deployments/aave-leverage-pool-intermediate-$(date +%s).json"
+  just deploy-aave-leverage-pool-start {{FACTORY_ADDRESS}} {{AAVE_LEVERAGE_POOL_PARAMS_JSON}} "$INTERMEDIATE_JSON"
+  just deploy-aave-leverage-pool-finish {{FACTORY_ADDRESS}} "$INTERMEDIATE_JSON"
+
 interact-aave-strategy ACTION *ARGS:
   ACTION={{ACTION}} \
   forge script script/InteractAaveStrategy.s.sol:InteractAaveStrategy --rpc-url {{env('RPC_URL')}} {{ARGS}} --sig 'run()'
