@@ -32,6 +32,17 @@ argument contains a glob (bash expands `--match-path test/unit/aave-leverage/*` 
 before forge sees it); and PowerShell mangles nested quotes and parentheses — for anything with a
 pipeline, write a `.sh` file and run that instead.
 
+**`just` lives at `/snap/bin/just`, not `~/.local/bin`.** It was installed via snap on this
+machine, so the PATH export the earlier draft suggested (`.foundry/bin:.local/bin`) still reports
+`just: command not found`. Use `.foundry/bin:/snap/bin:.local/bin`:
+
+```bash
+wsl -e bash -c 'export PATH=$HOME/.foundry/bin:/snap/bin:$HOME/.local/bin:$PATH; cd /mnt/e/dev/tibthecat/lidoV3/stVault_strategies/vaults-wrapper; just test-unit'
+```
+
+(Also note the repo path is `.../stVault_strategies/vaults-wrapper`, not the
+`lidoV3-custom-strategies` in the older example above.)
+
 ## 3. What was decided (do not re-litigate without reason)
 
 | # | Decision | Choice | Rationale |
@@ -59,27 +70,21 @@ d088cac  Add unit test coverage for the Aave strategies   <- pre-existing, from 
 
 **Not verified:** the mainnet fork test in `84f9f15` has **never been run** (see §5).
 
-## 5. NEXT STEP — run the fork test
+## 5. DONE — fork test run and passing (2026-08-10)
 
-`test/integration/aave-leverage.test.sol` is written, compiles, and skips unless `chainid == 1`.
-No mainnet RPC was configured in this checkout. The user said they would add one themselves.
+`test/integration/aave-leverage.test.sol` was run against a mainnet fork and **all 5 tests passed**,
+with no code changes needed. Locator `0xC1d0b3DE6792Bf6b4b37EccdcC24e45978Cfd2Eb`; Infura mainnet
+RPC in `.env.mainnet.local` (gitignored).
 
 ```bash
 just -E .env.mainnet.local test-integration aave-leverage.test.sol
+# 5 passed; 0 failed; 0 skipped  (finished in ~74s)
 ```
 
-Needs `RPC_URL` (mainnet) and `CORE_LOCATOR_ADDRESS` in that env file.
-
-**Why it matters more than it looks.** Every other test for this strategy runs against
-`MockAaveLeveragePool` — a fixture written to model Aave, then tested against itself. The fork test
-exists to break that circularity. In particular `testAaveBlocksCollateralTransferWhileInDebt`
-asserts the premise behind commit `d51ae50`: that Aave really does reject moving aTokens out of an
-indebted account. If that assertion fails, the reorder was solving a non-problem and the reasoning
-needs revisiting.
-
-Expect two things to possibly need adjusting on first run:
-- `AAVE_EMODE_CATEGORY_ID` (defaults to 1) if that is not the ETH-correlated category on Core.
-- Leverage sizes, if the forked Lido core's minting capacity differs from the mock's.
+The one that mattered — `testAaveBlocksCollateralTransferWhileInDebt` — passed against the *real*
+Aave v3 market, confirming Aave genuinely rejects moving aTokens out of an indebted account. So the
+repay-before-release reorder in `d51ae50` was solving a real problem, not a fixture artefact.
+`AAVE_EMODE_CATEGORY_ID` default (1) held and leverage sizes needed no adjustment.
 
 ## 6. Then: the remaining work, in order
 
