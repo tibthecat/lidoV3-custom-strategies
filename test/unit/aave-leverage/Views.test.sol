@@ -200,6 +200,7 @@ contract AaveLeverageStrategyViewsTest is SetupAaveLeverageStrategy {
         assertEq(strategy.debtWethOf(alice), 0, "full unwind clears the debt");
         assertEq(strategy.wstethOf(alice), 0, "all collateral withdrawn from Aave");
         assertEq(wsteth.balanceOf(address(strategy)), 0, "strategy retains no wstETH");
+        assertEq(weth.balanceOf(address(strategy)), 0, "strategy retains no WETH");
         assertGt(wsteth.balanceOf(_forwarderOf(alice)), 0, "unswapped remainder lands at the forwarder");
     }
 

@@ -550,9 +550,23 @@ contract AaveLeverageStrategy is
                     AAVE_REFERRAL_CODE
                 );
 
-                uint256 leftover = WSTETH.balanceOf(address(this));
-                if (leftover != 0) {
-                    IERC20(address(WSTETH)).safeTransfer(forwarder, leftover);
+                // Return any collateral that was withdrawn but not swapped.
+                uint256 leftoverWsteth = WSTETH.balanceOf(address(this));
+                if (leftoverWsteth != 0) {
+                    IERC20(address(WSTETH)).safeTransfer(forwarder, leftoverWsteth);
+                }
+
+                // Return any WETH the unwind over-recovered. Two things can leave WETH here: the
+                // flash borrow may exceed the debt actually owed (Aave's repay caps at the debt, so
+                // the surplus is never spent), and — the common case — the swap is deliberately
+                // sized against worst-case slippage (see previewUnwind), so on better execution it
+                // yields more than the flash loan owed. Between transactions this contract holds no
+                // WETH of its own, and the whole unwind is atomic and non-reentrant, so the entire
+                // balance here belongs to this exit. Sweeping it makes "the strategy retains
+                // nothing" an unconditional post-condition rather than a slippage-dependent one.
+                uint256 leftoverWeth = WETH.balanceOf(address(this));
+                if (leftoverWeth != 0) {
+                    WETH.safeTransfer(forwarder, leftoverWeth);
                 }
 
                 _checkHealthFactor(forwarder);

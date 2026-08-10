@@ -106,6 +106,27 @@ contract AaveLeverageStrategyExitTest is SetupAaveLeverageStrategy {
         assertEq(wsteth.balanceOf(address(strategy)), 0, "strategy must not retain wstETH");
     }
 
+    /// @dev previewUnwind sizes the swap against worst-case slippage, so on the mock's benign
+    /// execution it over-recovers WETH. That surplus must not strand in the strategy — it is swept
+    /// to the forwarder alongside the unswapped wstETH remainder.
+    function test_RequestExit_UnwindSweepsOverRecoveredWethToForwarder() public {
+        uint256 debt = _buildLeverage(1 ether);
+        address fwd = _forwarderOf(alice);
+        uint256 collateral = strategy.wstethOf(alice);
+
+        uint256 priceWad = WSTETH_PRICE_IN_WETH_RAY / 1e9; // ray -> wad
+        (uint256 swap, uint256 minOut) = strategy.previewUnwind(debt, priceWad, 200);
+        bytes memory params = abi.encode(debt, swap, minOut);
+
+        assertEq(weth.balanceOf(fwd), 0, "forwarder holds no WETH before the unwind");
+
+        vm.prank(alice);
+        strategy.requestExitByWsteth(collateral, params);
+
+        assertEq(weth.balanceOf(address(strategy)), 0, "strategy must not retain WETH");
+        assertGt(weth.balanceOf(fwd), 0, "over-recovered WETH is swept to the forwarder");
+    }
+
     function test_RequestExit_UnwindEmitsLeverageUnwound() public {
         uint256 debt = _buildLeverage(1 ether);
 
@@ -214,9 +235,7 @@ contract AaveLeverageStrategyExitTest is SetupAaveLeverageStrategy {
         vm.startPrank(alice);
         strategy.finalizeRequestExit(requestId);
 
-        vm.expectRevert(
-            abi.encodeWithSelector(AaveLeverageStrategy.ExitRequestAlreadyFinalized.selector, requestId)
-        );
+        vm.expectRevert(abi.encodeWithSelector(AaveLeverageStrategy.ExitRequestAlreadyFinalized.selector, requestId));
         strategy.finalizeRequestExit(requestId);
         vm.stopPrank();
     }
