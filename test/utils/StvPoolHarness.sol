@@ -12,6 +12,7 @@ import {AaveLeverageStrategyFactory} from "src/factories/AaveLeverageStrategyFac
 import {AaveStrategyFactory} from "src/factories/AaveStrategyFactory.sol";
 import {GGVStrategyFactory} from "src/factories/GGVStrategyFactory.sol";
 import {MellowStrategyFactory} from "src/factories/MellowStrategyFactory.sol";
+import {MorphoLeverageStrategyFactory} from "src/factories/MorphoLeverageStrategyFactory.sol";
 import {IDashboard} from "src/interfaces/core/IDashboard.sol";
 import {ILido} from "src/interfaces/core/ILido.sol";
 import {IStakingVault} from "src/interfaces/core/IStakingVault.sol";
@@ -55,7 +56,23 @@ contract StvPoolHarness is Test {
         GGV,
         MELLOW,
         AAVE,
-        AAVE_LEVERAGE
+        AAVE_LEVERAGE,
+        MORPHO_LEVERAGE
+    }
+
+    /// @dev MorphoLeverageStrategyFactory pins the market and its periphery at factory-deploy time;
+    /// encode this struct into `deployParams` (abi.encode(MorphoLeverageDeployParams({...}))).
+    struct MorphoLeverageDeployParams {
+        address morpho;
+        address weth;
+        address swapAdapter;
+        uint256 minHealthFactorWad;
+        address marketLoanToken;
+        address marketCollateralToken;
+        address marketOracle;
+        address marketIrm;
+        uint256 marketLltv;
+        bool allowListEnabled;
     }
 
     /// @dev AaveLeverageStrategyFactory takes six market-level constructor arguments and two
@@ -114,6 +131,30 @@ contract StvPoolHarness is Test {
         vm.deal(USER2, 100_000 ether);
         vm.deal(USER3, 100_000 ether);
         vm.deal(NODE_OPERATOR, 1000 ether);
+    }
+
+    /// @dev Isolated so its many locals don't inflate _deployWrapperSystem's stack frame.
+    function _newMorphoLeverageFactory(bytes memory deployParams)
+        private
+        returns (address factoryAddress, bytes memory strategyDeployBytes)
+    {
+        MorphoLeverageDeployParams memory p = abi.decode(deployParams, (MorphoLeverageDeployParams));
+        strategyDeployBytes = abi.encode(p.allowListEnabled);
+        factoryAddress = address(
+            new MorphoLeverageStrategyFactory(
+                MorphoLeverageStrategyFactory.FactoryConfig({
+                    morpho: p.morpho,
+                    weth: p.weth,
+                    swapAdapter: p.swapAdapter,
+                    minHealthFactorWad: p.minHealthFactorWad,
+                    marketLoanToken: p.marketLoanToken,
+                    marketCollateralToken: p.marketCollateralToken,
+                    marketOracle: p.marketOracle,
+                    marketIrm: p.marketIrm,
+                    marketLltv: p.marketLltv
+                })
+            )
+        );
     }
 
     function _deployWrapperSystem(DeploymentConfig memory config) internal returns (WrapperContext memory) {
@@ -194,6 +235,9 @@ contract StvPoolHarness is Test {
                     p.aavePool, p.aToken, p.weth, p.debtWeth, p.swapAdapter, p.eModeCategoryId
                 )
             );
+        } else if (config.strategyKind == StrategyKind.MORPHO_LEVERAGE) {
+            // Extracted into a helper to keep _deployWrapperSystem's stack frame under the limit.
+            (strategyFactoryAddress, strategyDeployBytes) = _newMorphoLeverageFactory(config.deployParams);
         }
         // StrategyKind.NONE: strategyFactoryAddress remains address(0)
 

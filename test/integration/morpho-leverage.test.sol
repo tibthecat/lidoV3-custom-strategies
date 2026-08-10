@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
+
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
+import {StvStrategyPoolHarness} from "test/utils/StvStrategyPoolHarness.sol";
+
+import {AllowList} from "../../src/AllowList.sol";
+import {StvStETHPool} from "../../src/StvStETHPool.sol";
+import {WithdrawalQueue} from "../../src/WithdrawalQueue.sol";
+import {IStrategy} from "../../src/interfaces/IStrategy.sol";
+import {IMorpho, Id, MarketParams} from "../../src/interfaces/morpho/IMorpho.sol";
+import {MockSwapAdapter} from "../../src/mock/aave/MockSwapAdapter.sol";
+import {MorphoLeverageStrategy} from "../../src/strategy/MorphoLeverageStrategy.sol";
+
+/**
+ * @title MorphoLeverageIntegrationTest
+ * @notice Integration test for MorphoLeverageStrategy against the REAL Morpho Blue singleton on a
+ *         mainnet fork, deployed end-to-end through Factory (like AaveIntegrationTest) on top of a
+ *         real Lido core (CoreHarness via CORE_LOCATOR_ADDRESS). The build leg mints real wstETH
+ *         through the pool and supplies it to a real Morpho wstETH/WETH market; the unwind leg swaps
+ *         via a MockSwapAdapter (the one piece the task allows mocking — a concrete adapter is out of
+ *         scope), seeded with WETH so the unwind can settle.
+ * @dev Run:  just -E .env.mainnet.local test-integration morpho-leverage.test.sol
+ *
+ *      The market this exercises is not knowable from constants alone — a Morpho market is a
+ *      (loan, collateral, oracle, irm, lltv) tuple and the oracle is market-specific. Supply the
+ *      market via env so this never asserts against a guessed, non-existent market:
+ *        MORPHO_MARKET_ORACLE  (required; the wstETH/WETH market's oracle)
+ *        MORPHO_MARKET_IRM     (default: mainnet adaptive-curve IRM)
+ *        MORPHO_MARKET_LLTV    (default: 0.945e18)
+ *      If the oracle env is unset or the resulting market has never been created on-chain, the whole
+ *      suite skips rather than reporting a misleading failure.
+ */
+contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
+    address public constant WSTETH = 0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0;
+    address public constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+    address public constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
+    address public constant DEFAULT_IRM = 0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC;
+    uint256 public constant DEFAULT_LLTV = 0.945e18;
+    uint256 public constant MIN_HEALTH_FACTOR_WAD = 1.05e18;
+
+    MorphoLeverageStrategy public morphoStrategy;
+    StvStETHPool public pool;
+    WithdrawalQueue public withdrawalQueue;
+    MockSwapAdapter public swapAdapter;
+
+    WrapperContext public ctx;
+
+    address public marketOracle;
+    address public marketIrm;
+    uint256 public marketLltv;
+
+    function isValidBlock() internal view returns (bool) {
+        return block.chainid == 1 && block.number >= 24684689;
+    }
+
+    function _marketReady() internal view returns (bool) {
+        if (marketOracle == address(0)) return false;
+        Id id = Id.wrap(
+            keccak256(
+                abi.encode(
+                    MarketParams({
+                        loanToken: WETH, collateralToken: WSTETH, oracle: marketOracle, irm: marketIrm, lltv: marketLltv
+                    })
+                )
+            )
+        );
+        return IMorpho(MORPHO).market(id).lastUpdate != 0;
+    }
+
+    function _grantStrategyRoleViaTimelock(bytes32 role, address account) internal {
+        bytes memory data = abi.encodeWithSignature("grantRole(bytes32,address)", role, account);
+        vm.startPrank(NODE_OPERATOR);
+        ctx.timelock.schedule(address(morphoStrategy), 0, data, bytes32(0), bytes32(0), 0);
+        ctx.timelock.execute(address(morphoStrategy), 0, data, bytes32(0), bytes32(0));
+        vm.stopPrank();
+    }
+
+    function setUp() public {
+        if (!isValidBlock()) vm.skip(true);
+        _initializeCore();
+
+        marketOracle = vm.envOr("MORPHO_MARKET_ORACLE", address(0));
+        marketIrm = vm.envOr("MORPHO_MARKET_IRM", DEFAULT_IRM);
+        marketLltv = vm.envOr("MORPHO_MARKET_LLTV", DEFAULT_LLTV);
+        if (!_marketReady()) vm.skip(true);
+
+        // Fixed-rate WETH<->wstETH swap for the unwind leg, priced off the live wstETH rate and
+        // seeded with WETH so swaps settle. A real deployment wires a genuine DEX/aggregator adapter.
+        uint256 priceRay = wsteth.stEthPerToken() * 1e9; // stETH(=~WETH) per wstETH, 1e18 -> 1e27
+        swapAdapter = new MockSwapAdapter(WETH, WSTETH, priceRay);
+        deal(WETH, address(swapAdapter), 1000 ether);
+
+        MorphoLeverageDeployParams memory p = MorphoLeverageDeployParams({
+            morpho: MORPHO,
+            weth: WETH,
+            swapAdapter: address(swapAdapter),
+            minHealthFactorWad: MIN_HEALTH_FACTOR_WAD,
+            marketLoanToken: WETH,
+            marketCollateralToken: WSTETH,
+            marketOracle: marketOracle,
+            marketIrm: marketIrm,
+            marketLltv: marketLltv,
+            allowListEnabled: false
+        });
+
+        ctx = _deployStvStETHPool(true, 0, 0, StrategyKind.MORPHO_LEVERAGE, abi.encode(p));
+        pool = StvStETHPool(payable(ctx.pool));
+        strategy = IStrategy(ctx.strategy);
+        morphoStrategy = MorphoLeverageStrategy(payable(ctx.strategy));
+        withdrawalQueue = pool.WITHDRAWAL_QUEUE();
+
+        // Unlike the Aave strategies, this one genuinely ships paused on the proxy (pause happens in
+        // initialize(), not the constructor). Going live is a timelock action: grant the resume roles
+        // and resume both features. emergencyCommittee is address(0) here, so no role is pre-granted.
+        _grantStrategyRoleViaTimelock(morphoStrategy.SUPPLY_RESUME_ROLE(), NODE_OPERATOR);
+        _grantStrategyRoleViaTimelock(morphoStrategy.LEVERAGE_RESUME_ROLE(), NODE_OPERATOR);
+        _grantStrategyRoleViaTimelock(morphoStrategy.SUPPLY_PAUSE_ROLE(), NODE_OPERATOR);
+        vm.startPrank(NODE_OPERATOR);
+        morphoStrategy.resumeSupply();
+        morphoStrategy.resumeLeverage();
+        vm.stopPrank();
+    }
+
+    /// @dev Proves the pause fix end-to-end: the strategy ships paused on the proxy, so a supply
+    /// before resume reverts. (Here we re-pause to observe it, since setUp resumes.)
+    function testRevertSupplyWhilePaused() public {
+        if (!isValidBlock() || !_marketReady()) vm.skip(true);
+
+        vm.prank(NODE_OPERATOR);
+        morphoStrategy.pauseSupply();
+
+        vm.prank(USER1);
+        vm.expectRevert(MorphoLeverageStrategy.SupplyFailed.selector);
+        morphoStrategy.supply{value: 1 ether}(address(0), 0, new bytes(0));
+    }
+
+    function testNormalSupplyFlow() public {
+        if (!isValidBlock() || !_marketReady()) vm.skip(true);
+        uint256 depositAmount = 1 ether;
+
+        core.increaseBufferedEther(steth.totalSupply() * 1 / 100);
+        uint256 wstethToMint = pool.remainingMintingCapacitySharesOf(USER1, depositAmount);
+
+        vm.prank(USER1);
+        uint256 stv = morphoStrategy.supply{value: depositAmount}(address(0), wstethToMint, new bytes(0));
+
+        assertGt(stv, 0, "stv should be minted on deposit");
+        assertEq(morphoStrategy.stvOf(USER1), stv);
+        assertEq(morphoStrategy.mintedStethSharesOf(USER1), wstethToMint);
+        // Morpho collateral tracks the supplied wstETH 1:1 (raw balance, no rebasing).
+        assertApproxEqAbs(morphoStrategy.wstethOf(USER1), wstethToMint, 1, "collateral should track supplied wsteth");
+        assertEq(morphoStrategy.wstethOf(address(morphoStrategy)), 0, "no residue on strategy");
+    }
+
+    function testBuildAndUnwindRoundTrip() public {
+        if (!isValidBlock() || !_marketReady()) vm.skip(true);
+
+        core.increaseBufferedEther(steth.totalSupply() * 5 / 100);
+
+        // Base position.
+        uint256 baseEth = 2 ether;
+        uint256 base = pool.remainingMintingCapacitySharesOf(USER1, baseEth);
+        vm.prank(USER1);
+        morphoStrategy.supply{value: baseEth}(address(0), base, new bytes(0));
+
+        // Build a modest leverage loop.
+        uint256 borrowWeth = 1 ether;
+        uint256 levered = pool.remainingMintingCapacitySharesOf(USER1, borrowWeth);
+        MorphoLeverageStrategy.LeverageParams memory pb = MorphoLeverageStrategy.LeverageParams({
+            borrowWeth: borrowWeth,
+            wstethToMintFromBorrow: levered,
+            wstethToSwap: 0,
+            minSwapOut: 0,
+            minCollateralAfter: base + levered,
+            maxDebtAfter: borrowWeth,
+            deadline: block.timestamp
+        });
+        vm.prank(USER1);
+        morphoStrategy.supplyLeveraged(address(0), 0, pb);
+
+        assertApproxEqAbs(morphoStrategy.wstethOf(USER1), base + levered, 2, "collateral = base + levered");
+        assertApproxEqAbs(morphoStrategy.debtWethOf(USER1), borrowWeth, 1, "debt equals borrow");
+        assertGt(morphoStrategy.healthFactorOf(USER1), 1e18, "levered position healthy");
+        assertEq(morphoStrategy.wstethOf(address(morphoStrategy)), 0, "no wstETH residue");
+
+        // Unwind fully: repay the debt, swapping enough collateral to cover it.
+        uint256 debt = morphoStrategy.debtWethOf(USER1);
+        uint256 swap = (debt * 1e27 / (wsteth.stEthPerToken() * 1e9)) * 105 / 100; // gross up for fee+margin
+        uint256 collateral = morphoStrategy.wstethOf(USER1);
+        MorphoLeverageStrategy.LeverageParams memory pu = MorphoLeverageStrategy.LeverageParams({
+            borrowWeth: debt,
+            wstethToMintFromBorrow: 0,
+            wstethToSwap: swap,
+            minSwapOut: debt,
+            minCollateralAfter: 0,
+            maxDebtAfter: 0,
+            deadline: block.timestamp
+        });
+        vm.prank(USER1);
+        morphoStrategy.unwind(collateral, pu);
+
+        assertEq(morphoStrategy.debtWethOf(USER1), 0, "debt fully repaid");
+        assertEq(morphoStrategy.wstethOf(USER1), 0, "all collateral withdrawn");
+        assertEq(morphoStrategy.wstethOf(address(morphoStrategy)), 0, "no wstETH residue after unwind");
+    }
+}
