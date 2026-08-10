@@ -104,10 +104,14 @@ repay-before-release reorder in `d51ae50` was solving a real problem, not a fixt
    - **Note for item 2 below:** because the swap is exact-input and sized for worst-case slippage,
      previewUnwind's recommended params *intentionally over-recover WETH* on good execution — so the
      WETH-sweep gap is now the natural next thing to close.
-2. **WETH sweep** — over-borrowing on the unwind strands WETH in the strategy. Only leftover wstETH
-   is swept today ([AaveLeverageStrategy.sol](../src/strategy/AaveLeverageStrategy.sol), end of
-   `requestExitByWsteth`). Use `repay`'s return value. Small. **More relevant now** that
-   previewUnwind (item 1) deliberately sizes swaps to over-recover WETH — see its note above.
+2. **WETH sweep** — ✅ DONE (2026-08-10, commit `b91cc9d`). The unwind now sweeps any WETH balance
+   left in the strategy back to the forwarder, right after the existing wstETH sweep at the end of
+   `requestExitByWsteth`. Chose a full-balance sweep over threading `repay`'s return value: it
+   covers *both* stranding sources (over-borrow where Aave's repay caps at the debt, and the
+   over-recovering swap from item 1) in one line, and the strategy holds no WETH of its own between
+   transactions so the whole balance is this exit's. Tested in
+   [Exit.test.sol](../test/unit/aave-leverage/Exit.test.sol)
+   (`test_RequestExit_UnwindSweepsOverRecoveredWethToForwarder`).
 3. **A production `ISwapAdapter`** — only `MockSwapAdapter` exists (fixed rate, test-only). Required
    before any deployment and the largest new audit surface. Needs real slippage/MEV protection.
 4. **Deploy scripts + config** — an `AaveLeverageStrategyFactory` counterpart to
