@@ -3,6 +3,7 @@ pragma solidity 0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import {AllowList} from "src/AllowList.sol";
 import {StvStETHPool} from "src/StvStETHPool.sol";
@@ -11,8 +12,12 @@ import {WithdrawalQueue} from "src/WithdrawalQueue.sol";
 import {IStrategy} from "src/interfaces/IStrategy.sol";
 import {IStrategyCallForwarder} from "src/interfaces/IStrategyCallForwarder.sol";
 import {ISwapAdapter} from "src/interfaces/ISwapAdapter.sol";
+import {IWETH} from "src/interfaces/IWETH.sol";
 import {IWstETH} from "src/interfaces/core/IWstETH.sol";
-import {IMorpho, Id, MarketParams, Position} from "src/interfaces/morpho/IMorpho.sol";
+import {IMorpho, Id, Market, MarketParams, Position} from "src/interfaces/morpho/IMorpho.sol";
+import {IMorphoOracle} from "src/interfaces/morpho/IMorphoOracle.sol";
+import {IMorphoRepayCallback} from "src/interfaces/morpho/IMorphoRepayCallback.sol";
+import {IMorphoSupplyCollateralCallback} from "src/interfaces/morpho/IMorphoSupplyCollateralCallback.sol";
 
 import {StrategyCallForwarderRegistry} from "src/strategy/StrategyCallForwarderRegistry.sol";
 import {FeaturePausable} from "src/utils/FeaturePausable.sol";
@@ -26,11 +31,6 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
  * against the enlarged position inside Morpho's supplyCollateral callback to fund the collateral it
  * promised; unwinding repays debt and swaps part of the collateral back to WETH via a pluggable
  * ISwapAdapter inside Morpho's repay callback.
- *
- * MILESTONE STATUS: this file currently ships the supply-only surface (mint + supplyCollateral +
- * synchronous exit), the independently-useful base position. The leveraged build/unwind callbacks
- * are added in a second milestone; the header below documents the full intended design so reviewers
- * of the base contract already have the leverage rationale in view.
  *
  * @dev Deliberate design choices, carried forward from AaveLeverageStrategy and adapted to Morpho:
  *
@@ -73,10 +73,10 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
  *    even though the Morpho position is credited to onBehalf = forwarder. This is a real, transient
  *    deviation from the codebase's "custody never leaves the forwarder" invariant — the same
  *    deviation AaveLeverageStrategy makes by being the flash-loan receiver. Every state-changing
- *    call therefore asserts/sweeps so that NO wstETH or WETH is left on the strategy when it returns.
- *    (The supply-only and synchronous-exit paths in this milestone keep custody in the forwarder
- *    entirely — the forwarder itself calls supplyCollateral/withdrawCollateral — so the caveat only
- *    bites once the leverage callbacks land.)
+ *    call therefore asserts/sweeps so that NO wstETH or WETH is left on the strategy when it returns
+ *    (_assertNoStrategyResidue). The plain supply() and synchronous requestExitByWsteth() paths keep
+ *    custody in the forwarder entirely — the forwarder itself calls supplyCollateral /
+ *    withdrawCollateral — so the caveat bites only on the leveraged build/unwind legs.
  *
  * 4. THIS IS AN ENTRY-TIME RISK GATE ONLY. There is no leverage-multiple cap beyond what the pool's
  *    reserve ratio already implies (max native leverage = 1/reserveRatio), no automated
@@ -87,7 +87,14 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
  *    staked ~3.8% against ~5.5% borrow), and leverage multiplies a spread that is not reliably
  *    positive — a product concern, not something this contract judges.
  */
-contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, StrategyCallForwarderRegistry {
+contract MorphoLeverageStrategy is
+    IStrategy,
+    IMorphoSupplyCollateralCallback,
+    IMorphoRepayCallback,
+    AllowList,
+    FeaturePausable,
+    StrategyCallForwarderRegistry
+{
     using SafeERC20 for IERC20;
 
     // ================================================================================
@@ -97,6 +104,23 @@ contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, Strate
     bytes32 public constant SUPPLY_FEATURE = keccak256("SUPPLY_FEATURE");
     bytes32 public constant SUPPLY_PAUSE_ROLE = keccak256("SUPPLY_PAUSE_ROLE");
     bytes32 public constant SUPPLY_RESUME_ROLE = keccak256("SUPPLY_RESUME_ROLE");
+
+    /// @dev Leverage has its own pausable feature so building leverage can be killed in a crisis
+    /// without freezing plain supply or exits. Unwinding is deliberately NOT gated by it — a user
+    /// must always be able to deleverage/exit, even while new leverage is paused.
+    bytes32 public constant LEVERAGE_FEATURE = keccak256("LEVERAGE_FEATURE");
+    bytes32 public constant LEVERAGE_PAUSE_ROLE = keccak256("LEVERAGE_PAUSE_ROLE");
+    bytes32 public constant LEVERAGE_RESUME_ROLE = keccak256("LEVERAGE_RESUME_ROLE");
+
+    /// @dev Morpho's oracle price fixed-point scale.
+    uint256 internal constant ORACLE_PRICE_SCALE = 1e36;
+    uint256 internal constant WAD = 1e18;
+
+    /// @dev In-flight operation discriminator, gating the Morpho callbacks. A callback that fires
+    /// with OP_NONE set (no operation genuinely in flight) is rejected.
+    uint8 internal constant OP_NONE = 0;
+    uint8 internal constant OP_BUILD = 1;
+    uint8 internal constant OP_UNWIND = 2;
 
     // ================================================================================
     // IMMUTABLES
@@ -109,9 +133,12 @@ contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, Strate
     IERC20 public immutable WETH;
     ISwapAdapter public immutable SWAP_ADAPTER;
 
-    /// @dev 1e18-scaled floor for the UI-only health view and the leverage post-conditions' margin.
-    /// Must sit with real margin above the market's liquidation threshold to absorb price movement
-    /// between a caller's off-chain quote and execution.
+    /// @dev 1e18-scaled health-factor floor. ADVISORY ONLY — deliberately NOT enforced on-chain. The
+    /// authoritative gate is the caller-supplied minCollateralAfter/maxDebtAfter post-conditions,
+    /// which keep the correctness path oracle-free (see design note #1); enforcing a health floor here
+    /// would require reading the market oracle on the authoritative path, which this design avoids.
+    /// It is published so keepers/UIs can compare it against healthFactorOf() and so the intended
+    /// safety margin is pinned at deploy time.
     uint256 public immutable MIN_HEALTH_FACTOR_WAD;
 
     /// @dev The market this deployment is pinned to. A Morpho market is an immutable
@@ -141,6 +168,12 @@ contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, Strate
         mapping(bytes32 requestId => ExitRequest request) exitRequests;
         mapping(address user => uint256 nonce) exitNonce;
         bool reentrancyLocked;
+        /// @dev Set to OP_BUILD/OP_UNWIND for the duration of a leveraged operation; the Morpho
+        /// callbacks read it to confirm an operation is genuinely in flight.
+        uint8 currentOp;
+        /// @dev Whether a forwarder has already granted this strategy Morpho authorization. Set once,
+        /// lazily, on the forwarder's first leveraged supply.
+        mapping(address forwarder => bool authorized) morphoAuthorized;
     }
 
     // keccak256(abi.encode(uint256(keccak256("pool.storage.MorphoLeverageStrategy")) - 1)) & ~bytes32(uint256(0xff))
@@ -164,6 +197,21 @@ contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, Strate
     error NotExitRequestOwner(bytes32 requestId, address caller);
     error ExitRequestAlreadyFinalized(bytes32 requestId);
     error Reentrant();
+    error DeadlinePassed(uint256 deadline);
+    error UnauthorizedCallback(address caller);
+    error NoOperationInFlight(uint8 expected);
+    error SwapExceedsWithdraw(uint256 wstethToSwap, uint256 collateralToWithdraw);
+    error CollateralBelowMin(uint256 collateral, uint256 minCollateralAfter);
+    error DebtAboveMax(uint256 debt, uint256 maxDebtAfter);
+    error StrategyResidue(uint256 wsteth, uint256 weth);
+    error UnexpectedETH(address sender);
+
+    // ================================================================================
+    // EVENTS
+    // ================================================================================
+
+    event LeverageBuilt(address indexed user, uint256 borrowWeth, uint256 wstethMinted);
+    event LeverageUnwound(address indexed user, uint256 repaidWeth, uint256 collateralWithdrawn);
 
     // ================================================================================
     // MODIFIERS
@@ -263,12 +311,22 @@ contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, Strate
         _grantRole(DEFAULT_ADMIN_ROLE, admin_);
         if (address(0) != supplyPauser_) {
             _grantRole(SUPPLY_PAUSE_ROLE, supplyPauser_);
+            _grantRole(LEVERAGE_PAUSE_ROLE, supplyPauser_);
         }
 
         _initializeAllowList(admin_);
         __AccessControlEnumerable_init();
 
+        // Ship paused on the proxy (see @dev above). Both features start paused; nothing in src/
+        // grants either resume role, so the timelock must grant them and resume to go live.
         _pauseFeature(SUPPLY_FEATURE);
+        _pauseFeature(LEVERAGE_FEATURE);
+    }
+
+    /// @dev Only ever expected to receive ETH from IWETH.withdraw() while unwrapping the WETH borrowed
+    /// inside onMorphoSupplyCollateral. Guarded so stray ETH sent directly here can't get stuck.
+    receive() external payable {
+        if (msg.sender != address(WETH)) revert UnexpectedETH(msg.sender);
     }
 
     // =================================================================================
@@ -281,6 +339,14 @@ contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, Strate
 
     function resumeSupply() external onlyRole(SUPPLY_RESUME_ROLE) {
         _resumeFeature(SUPPLY_FEATURE);
+    }
+
+    function pauseLeverage() external onlyRole(LEVERAGE_PAUSE_ROLE) {
+        _pauseFeature(LEVERAGE_FEATURE);
+    }
+
+    function resumeLeverage() external onlyRole(LEVERAGE_RESUME_ROLE) {
+        _resumeFeature(LEVERAGE_FEATURE);
     }
 
     // =================================================================================
@@ -323,17 +389,207 @@ contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, Strate
         }
 
         if (wstethToMint > 0) {
-            fwd.doCall(POOL, abi.encodeWithSelector(StvStETHPool.mintWsteth.selector, wstethToMint));
-            fwd.doCall(address(WSTETH), abi.encodeWithSelector(WSTETH.approve.selector, address(MORPHO), wstethToMint));
-            fwd.doCall(
-                address(MORPHO),
-                abi.encodeWithSelector(
-                    IMorpho.supplyCollateral.selector, _marketParams(), wstethToMint, address(fwd), bytes("")
-                )
-            );
+            _mintAndSupplyBaseCollateral(fwd, address(fwd), wstethToMint);
         }
 
         emit StrategySupplied(user, referral, msg.value, stv, wstethToMint, params);
+    }
+
+    /// @dev Base (unlevered) collateral leg shared by supply() and supplyLeveraged(): the forwarder
+    /// mints wstETH and supplies it as its own Morpho collateral with empty callback data, so Morpho
+    /// pulls the wstETH straight from the forwarder and custody never leaves it.
+    function _mintAndSupplyBaseCollateral(IStrategyCallForwarder fwd, address forwarder, uint256 wstethToMint) private {
+        fwd.doCall(POOL, abi.encodeWithSelector(StvStETHPool.mintWsteth.selector, wstethToMint));
+        fwd.doCall(address(WSTETH), abi.encodeWithSelector(WSTETH.approve.selector, address(MORPHO), wstethToMint));
+        fwd.doCall(
+            address(MORPHO),
+            abi.encodeWithSelector(
+                IMorpho.supplyCollateral.selector, _marketParams(), wstethToMint, forwarder, bytes("")
+            )
+        );
+    }
+
+    // =================================================================================
+    // LEVERAGE — BUILD
+    // =================================================================================
+
+    /// @notice Caller-supplied sizing + post-conditions for a leveraged build/unwind. All amounts
+    /// are supplied off-chain (no on-chain oracle in the authoritative path — see design note #1);
+    /// the raw-amount post-conditions are the on-chain gate.
+    struct LeverageParams {
+        /// @dev Build: WETH to borrow against the enlarged position. Unwind: WETH debt to repay.
+        uint256 borrowWeth;
+        /// @dev Build only: wstETH to mint from the borrowed ETH and supply as extra collateral.
+        uint256 wstethToMintFromBorrow;
+        /// @dev Unwind only: collateral wstETH to swap back to WETH to fund the repay (<= the
+        /// unwind's collateralToWithdraw). The un-swapped remainder is returned to the forwarder.
+        uint256 wstethToSwap;
+        /// @dev Unwind only: WETH slippage floor on the swap. Must cover borrowWeth to close the repay.
+        uint256 minSwapOut;
+        /// @dev Post-condition: forwarder collateral must be >= this after the operation.
+        uint256 minCollateralAfter;
+        /// @dev Post-condition: forwarder debt (in WETH assets) must be <= this after the operation.
+        uint256 maxDebtAfter;
+        /// @dev Latest block.timestamp the operation may execute at.
+        uint256 deadline;
+    }
+
+    /**
+     * @notice Opens or adds to a leveraged position in one transaction. First supplies `wstethToMint`
+     * of base collateral exactly like supply(), then — if `p.borrowWeth != 0` — builds leverage:
+     * calls Morpho supplyCollateral for `p.wstethToMintFromBorrow` with THIS strategy as caller so
+     * the onMorphoSupplyCollateral callback fires, borrows `p.borrowWeth` WETH against the
+     * just-credited position, unwraps it to ETH, stakes it through the pool and mints
+     * `p.wstethToMintFromBorrow` of wstETH natively, and hands that wstETH to Morpho as the promised
+     * collateral. The pool's own minting-capacity cap bounds `p.wstethToMintFromBorrow`; Morpho's own
+     * health check bounds `p.borrowWeth`; and the caller-supplied `minCollateralAfter`/`maxDebtAfter`
+     * are asserted afterwards.
+     * @param referral Referral forwarded to the pool's ETH deposits.
+     * @param wstethToMint Base wstETH to mint and supply (may be 0 to lever only fresh ETH).
+     * @param p Leverage sizing + post-conditions (see LeverageParams).
+     * @return stv stv minted for the ETH supplied via msg.value.
+     */
+    function supplyLeveraged(address referral, uint256 wstethToMint, LeverageParams calldata p)
+        external
+        payable
+        nonReentrant
+        returns (uint256 stv)
+    {
+        if (block.timestamp > p.deadline) revert DeadlinePassed(p.deadline);
+        if (msg.value == 0 && wstethToMint == 0 && p.borrowWeth == 0) {
+            revert ZeroArgument("msg.value, wstethToMint and borrowWeth");
+        }
+        _checkFeatureNotPaused(SUPPLY_FEATURE);
+        _checkFeatureNotPaused(LEVERAGE_FEATURE);
+
+        address user = _msgSender();
+        if (ALLOW_LIST_ENABLED && !isAllowListed(user)) revert NotAllowListed(user);
+
+        IStrategyCallForwarder fwd = _getOrCreateCallForwarder(user);
+        address forwarder = address(fwd);
+
+        if (msg.value > 0) {
+            stv = StvStETHPool(payable(POOL)).depositETH{value: msg.value}(forwarder, referral);
+        }
+        if (wstethToMint > 0) {
+            _mintAndSupplyBaseCollateral(fwd, forwarder, wstethToMint);
+        }
+
+        if (p.borrowWeth > 0) {
+            _ensureAuthorized(fwd, forwarder);
+
+            MorphoLeverageStrategyStorage storage $ = _getStorage();
+            $.currentOp = OP_BUILD;
+            // Morpho pulls the promised collateral from THIS strategy after the callback returns.
+            WSTETH.approve(address(MORPHO), p.wstethToMintFromBorrow);
+            MORPHO.supplyCollateral(
+                _marketParams(), p.wstethToMintFromBorrow, forwarder, abi.encode(forwarder, referral, p.borrowWeth)
+            );
+            $.currentOp = OP_NONE;
+
+            _assertNoStrategyResidue();
+            _checkPostConditions(forwarder, p.minCollateralAfter, p.maxDebtAfter);
+            emit LeverageBuilt(user, p.borrowWeth, p.wstethToMintFromBorrow);
+        }
+
+        emit StrategySupplied(user, referral, msg.value, stv, wstethToMint, abi.encode(p.borrowWeth));
+    }
+
+    /// @inheritdoc IMorphoSupplyCollateralCallback
+    /// @dev Build leg. Fired by Morpho on this strategy after the position is credited with the
+    /// promised collateral but before Morpho pulls it. Borrows WETH on the forwarder's behalf,
+    /// unwraps to ETH, stakes it through the pool and mints the promised wstETH natively (design note
+    /// #0 — never a DEX buy), then routes that wstETH here so Morpho can pull it.
+    function onMorphoSupplyCollateral(uint256 assets, bytes calldata data) external {
+        if (msg.sender != address(MORPHO)) revert UnauthorizedCallback(msg.sender);
+        MorphoLeverageStrategyStorage storage $ = _getStorage();
+        if ($.currentOp != OP_BUILD) revert NoOperationInFlight(OP_BUILD);
+
+        (address forwarder, address referral, uint256 borrowWeth) = abi.decode(data, (address, address, uint256));
+
+        // Debt is opened in the forwarder's name; the WETH lands here (the caller of borrow).
+        MORPHO.borrow(_marketParams(), borrowWeth, 0, forwarder, address(this));
+        IWETH(address(WETH)).withdraw(borrowWeth);
+
+        StvStETHPool(payable(POOL)).depositETH{value: borrowWeth}(forwarder, referral);
+        IStrategyCallForwarder fwd = IStrategyCallForwarder(forwarder);
+        fwd.doCall(POOL, abi.encodeWithSelector(StvStETHPool.mintWsteth.selector, assets));
+        // Route the freshly-minted wstETH to this strategy so Morpho can pull it as the collateral.
+        fwd.safeTransferERC20(address(WSTETH), address(this), assets);
+    }
+
+    // =================================================================================
+    // LEVERAGE — UNWIND
+    // =================================================================================
+
+    /**
+     * @notice Unwinds (fully or partially) a leveraged position. Repays `p.borrowWeth` of the
+     * forwarder's WETH debt through Morpho's repay callback: Morpho reduces the debt first, then
+     * fires onMorphoRepay, inside which this strategy withdraws `collateralToWithdraw` of collateral,
+     * swaps `p.wstethToSwap` of it back to WETH via the swap adapter (floor `p.minSwapOut`, which must
+     * cover the repay), and leaves that WETH for Morpho to pull. Any WETH the swap over-recovered and
+     * the un-swapped wstETH are swept back to the forwarder. NOT gated by LEVERAGE_FEATURE — a user
+     * can always deleverage.
+     * @param collateralToWithdraw wstETH collateral to withdraw from Morpho (>= p.wstethToSwap).
+     * @param p Unwind sizing + post-conditions (see LeverageParams).
+     */
+    function unwind(uint256 collateralToWithdraw, LeverageParams calldata p) external nonReentrant {
+        if (block.timestamp > p.deadline) revert DeadlinePassed(p.deadline);
+        if (collateralToWithdraw == 0) revert ZeroArgument("collateralToWithdraw");
+        if (p.borrowWeth == 0) revert ZeroArgument("borrowWeth");
+        if (p.wstethToSwap > collateralToWithdraw) revert SwapExceedsWithdraw(p.wstethToSwap, collateralToWithdraw);
+
+        address user = _msgSender();
+        IStrategyCallForwarder fwd = _getOrCreateCallForwarder(user);
+        address forwarder = address(fwd);
+
+        MorphoLeverageStrategyStorage storage $ = _getStorage();
+        $.currentOp = OP_UNWIND;
+        MORPHO.repay(
+            _marketParams(),
+            p.borrowWeth,
+            0,
+            forwarder,
+            abi.encode(forwarder, collateralToWithdraw, p.wstethToSwap, p.minSwapOut)
+        );
+        $.currentOp = OP_NONE;
+
+        // Sweep everything the unwind left here back to the forwarder: the un-swapped wstETH, and any
+        // WETH the swap over-recovered beyond the repay (the swap is sized against worst-case
+        // slippage). Between transactions this strategy holds nothing, so the whole balance is this
+        // unwind's — sweeping makes "the strategy retains nothing" an unconditional post-condition.
+        uint256 leftoverWsteth = IERC20(address(WSTETH)).balanceOf(address(this));
+        if (leftoverWsteth != 0) IERC20(address(WSTETH)).safeTransfer(forwarder, leftoverWsteth);
+        uint256 leftoverWeth = WETH.balanceOf(address(this));
+        if (leftoverWeth != 0) WETH.safeTransfer(forwarder, leftoverWeth);
+
+        _assertNoStrategyResidue();
+        _checkPostConditions(forwarder, p.minCollateralAfter, p.maxDebtAfter);
+        emit LeverageUnwound(user, p.borrowWeth, collateralToWithdraw);
+    }
+
+    /// @inheritdoc IMorphoRepayCallback
+    /// @dev Unwind leg. Fired by Morpho on this strategy after the forwarder's debt is reduced but
+    /// before Morpho pulls the repay WETH. The reduced debt is what makes the collateral movable:
+    /// this withdraws it (the forwarder authorized this strategy at build time), swaps part back to
+    /// WETH, and approves Morpho to pull `assets` of it. Leftovers are swept in unwind().
+    function onMorphoRepay(uint256 assets, bytes calldata data) external {
+        if (msg.sender != address(MORPHO)) revert UnauthorizedCallback(msg.sender);
+        MorphoLeverageStrategyStorage storage $ = _getStorage();
+        if ($.currentOp != OP_UNWIND) revert NoOperationInFlight(OP_UNWIND);
+
+        (address forwarder, uint256 collateralToWithdraw, uint256 wstethToSwap, uint256 minSwapOut) =
+            abi.decode(data, (address, uint256, uint256, uint256));
+
+        MORPHO.withdrawCollateral(_marketParams(), collateralToWithdraw, forwarder, address(this));
+
+        if (wstethToSwap > 0) {
+            WSTETH.approve(address(SWAP_ADAPTER), wstethToSwap);
+            SWAP_ADAPTER.swapExactInput(address(WSTETH), address(WETH), wstethToSwap, minSwapOut, address(this));
+        }
+
+        // Morpho pulls `assets` WETH from this strategy after the callback returns.
+        WETH.approve(address(MORPHO), assets);
     }
 
     // =================================================================================
@@ -453,6 +709,30 @@ contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, Strate
             .remainingMintingCapacitySharesOf(address(getStrategyCallForwarderAddress(_user)), _ethToFund);
     }
 
+    /// @notice Live outstanding WETH debt (in assets) of the user's forwarder.
+    function debtWethOf(address _user) external view returns (uint256) {
+        Position memory p = MORPHO.position(MARKET_ID, address(getStrategyCallForwarderAddress(_user)));
+        return _debtAssets(p.borrowShares);
+    }
+
+    /**
+     * @notice UI-ONLY, NON-AUTHORITATIVE health factor (1e18-scaled) of the user's forwarder,
+     * type(uint256).max if it has no debt. Unlike everything on the state-changing path, this DOES
+     * read the market oracle (see design note #1) — it exists for front-ends, and nothing in this
+     * contract's correctness depends on it. The authoritative gates are the caller-supplied
+     * minCollateralAfter/maxDebtAfter post-conditions.
+     */
+    function healthFactorOf(address _user) external view returns (uint256 healthFactor) {
+        Position memory p = MORPHO.position(MARKET_ID, address(getStrategyCallForwarderAddress(_user)));
+        uint256 debt = _debtAssets(p.borrowShares);
+        if (debt == 0) return type(uint256).max;
+
+        uint256 price = IMorphoOracle(MARKET_ORACLE).price();
+        uint256 collateralValue = Math.mulDiv(uint256(p.collateral), price, ORACLE_PRICE_SCALE);
+        uint256 maxBorrow = Math.mulDiv(collateralValue, MARKET_LLTV, WAD);
+        healthFactor = Math.mulDiv(maxBorrow, WAD, debt);
+    }
+
     // =================================================================================
     // INTERNAL
     // =================================================================================
@@ -466,5 +746,41 @@ contract MorphoLeverageStrategy is IStrategy, AllowList, FeaturePausable, Strate
             irm: MARKET_IRM,
             lltv: MARKET_LLTV
         });
+    }
+
+    /// @dev Grants this strategy Morpho authorization over the forwarder's position, once, lazily.
+    /// One authorization covers borrow + withdraw uniformly (design note #3); repay needs none.
+    function _ensureAuthorized(IStrategyCallForwarder fwd, address forwarder) private {
+        MorphoLeverageStrategyStorage storage $ = _getStorage();
+        if ($.morphoAuthorized[forwarder]) return;
+
+        fwd.doCall(address(MORPHO), abi.encodeWithSelector(IMorpho.setAuthorization.selector, address(this), true));
+        $.morphoAuthorized[forwarder] = true;
+    }
+
+    /// @dev Converts borrow shares to WETH assets, rounding up (never understates what is owed).
+    function _debtAssets(uint256 borrowShares) internal view returns (uint256) {
+        if (borrowShares == 0) return 0;
+        Market memory m = MORPHO.market(MARKET_ID);
+        if (m.totalBorrowShares == 0) return 0;
+        return Math.mulDiv(borrowShares, m.totalBorrowAssets, m.totalBorrowShares, Math.Rounding.Ceil);
+    }
+
+    /// @dev Authoritative, oracle-free leverage gate: the forwarder's raw collateral and WETH debt
+    /// must land within the caller-supplied bounds after the operation.
+    function _checkPostConditions(address forwarder, uint256 minCollateralAfter, uint256 maxDebtAfter) internal view {
+        Position memory p = MORPHO.position(MARKET_ID, forwarder);
+        uint256 collateral = uint256(p.collateral);
+        uint256 debt = _debtAssets(p.borrowShares);
+        if (collateral < minCollateralAfter) revert CollateralBelowMin(collateral, minCollateralAfter);
+        if (debt > maxDebtAfter) revert DebtAboveMax(debt, maxDebtAfter);
+    }
+
+    /// @dev Enforces the custody caveat: no wstETH or WETH may be left on the strategy at the end of a
+    /// state-changing leveraged call (see contract-level note #3).
+    function _assertNoStrategyResidue() internal view {
+        uint256 wstethBal = IERC20(address(WSTETH)).balanceOf(address(this));
+        uint256 wethBal = WETH.balanceOf(address(this));
+        if (wstethBal != 0 || wethBal != 0) revert StrategyResidue(wstethBal, wethBal);
     }
 }

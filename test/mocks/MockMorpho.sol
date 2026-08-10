@@ -33,6 +33,9 @@ contract MockMorpho is IMorpho {
     mapping(Id => Market) internal _market;
     mapping(Id => MarketParams) internal _idToMarketParams;
     mapping(address => mapping(address => bool)) public isAuthorized;
+    /// @dev Number of setAuthorization calls made by each authorizer, so tests can assert the
+    /// strategy authorizes a forwarder exactly once.
+    mapping(address authorizer => uint256 count) public authorizationCallCount;
 
     error Unhealthy();
     error Unauthorized();
@@ -155,6 +158,7 @@ contract MockMorpho is IMorpho {
 
     function setAuthorization(address authorized, bool newIsAuthorized) external {
         isAuthorized[msg.sender][authorized] = newIsAuthorized;
+        authorizationCallCount[msg.sender] += 1;
     }
 
     // ---- views ----
