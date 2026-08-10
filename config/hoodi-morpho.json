@@ -1,0 +1,30 @@
+{
+  "vaultConfig": {
+    "nodeOperator": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+    "nodeOperatorManager": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+    "nodeOperatorFeeBP": 10,
+    "confirmExpiry": 3600
+  },
+  "commonPoolConfig": {
+    "minWithdrawalDelayTime": 3600,
+    "name": "Staked ETH Morpho Leverage Pool",
+    "symbol": "mlSTV",
+    "emergencyCommittee": "0x707FeE656754F62A9DE2f4a391D126cB25478311"
+  },
+  "auxiliaryPoolConfig": {
+    "allowListEnabled": true,
+    "allowListManager": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+    "mintingEnabled": true,
+    "reserveRatioGapBP": 250
+  },
+  "timelockConfig": {
+    "minDelaySeconds": 60,
+    "proposer": "0x707FeE656754F62A9DE2f4a391D126cB25478311",
+    "executor": "0x707FeE656754F62A9DE2f4a391D126cB25478311"
+  },
+  "strategyFactory": "0x0000000000000000000000000000000000000000",
+  "connectDepositWei": 1000000000000000000,
+  "morpho": {
+    "allowListEnabled": false
+  }
+}
