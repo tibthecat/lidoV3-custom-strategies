@@ -24,13 +24,14 @@ import {MorphoLeverageStrategy} from "../../src/strategy/MorphoLeverageStrategy.
  * @dev Run:  just -E .env.mainnet.local test-integration morpho-leverage.test.sol
  *
  *      The market this exercises is not knowable from constants alone — a Morpho market is a
- *      (loan, collateral, oracle, irm, lltv) tuple and the oracle is market-specific. Supply the
- *      market via env so this never asserts against a guessed, non-existent market:
- *        MORPHO_MARKET_ORACLE  (required; the wstETH/WETH market's oracle)
- *        MORPHO_MARKET_IRM     (default: mainnet adaptive-curve IRM)
- *        MORPHO_MARKET_LLTV    (default: 0.945e18)
- *      If the oracle env is unset or the resulting market has never been created on-chain, the whole
- *      suite skips rather than reporting a misleading failure.
+ *      (loan, collateral, oracle, irm, lltv) tuple and the oracle is market-specific. Supply it via
+ *      env, easiest first:
+ *        MORPHO_MARKET_ID      (a wstETH/WETH market id; oracle/irm/lltv are read off Morpho), OR
+ *        MORPHO_MARKET_ORACLE  (the wstETH/WETH market's oracle)
+ *          + MORPHO_MARKET_IRM  (default: mainnet adaptive-curve IRM)
+ *          + MORPHO_MARKET_LLTV (default: 0.945e18)
+ *      If nothing is set or the resulting market has never been created on-chain, the whole suite
+ *      skips rather than reporting a misleading failure.
  */
 contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
     address public constant WSTETH = 0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0;
@@ -53,6 +54,27 @@ contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
 
     function isValidBlock() internal view returns (bool) {
         return block.chainid == 1 && block.number >= 24684689;
+    }
+
+    /// @dev Resolves the target market from env. Easiest: set MORPHO_MARKET_ID to the market's id
+    /// (copy it from the Morpho app) and the oracle/irm/lltv are read straight off Morpho on the
+    /// fork. Otherwise fall back to MORPHO_MARKET_ORACLE (+ optional IRM/LLTV) and the standard
+    /// WETH/wstETH tuple.
+    function _resolveMarket() internal {
+        bytes32 marketId = vm.envOr("MORPHO_MARKET_ID", bytes32(0));
+        if (marketId != bytes32(0)) {
+            MarketParams memory mp = IMorpho(MORPHO).idToMarketParams(Id.wrap(marketId));
+            require(
+                mp.loanToken == WETH && mp.collateralToken == WSTETH, "MORPHO_MARKET_ID is not a WETH/wstETH market"
+            );
+            marketOracle = mp.oracle;
+            marketIrm = mp.irm;
+            marketLltv = mp.lltv;
+        } else {
+            marketOracle = vm.envOr("MORPHO_MARKET_ORACLE", address(0));
+            marketIrm = vm.envOr("MORPHO_MARKET_IRM", DEFAULT_IRM);
+            marketLltv = vm.envOr("MORPHO_MARKET_LLTV", DEFAULT_LLTV);
+        }
     }
 
     function _marketReady() internal view returns (bool) {
@@ -78,13 +100,14 @@ contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
     }
 
     function setUp() public {
-        if (!isValidBlock()) vm.skip(true);
+        // Early-return (not vm.skip) when there's nothing to set up: a vm.skip() in setUp AFTER real
+        // work (core init) is reported by Foundry as a failure, not a skip. Each test skips itself
+        // cleanly at its own top instead.
+        if (!isValidBlock()) return;
         _initializeCore();
 
-        marketOracle = vm.envOr("MORPHO_MARKET_ORACLE", address(0));
-        marketIrm = vm.envOr("MORPHO_MARKET_IRM", DEFAULT_IRM);
-        marketLltv = vm.envOr("MORPHO_MARKET_LLTV", DEFAULT_LLTV);
-        if (!_marketReady()) vm.skip(true);
+        _resolveMarket();
+        if (!_marketReady()) return;
 
         // Fixed-rate WETH<->wstETH swap for the unwind leg, priced off the live wstETH rate and
         // seeded with WETH so swaps settle. A real deployment wires a genuine DEX/aggregator adapter.
@@ -126,7 +149,10 @@ contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
     /// @dev Proves the pause fix end-to-end: the strategy ships paused on the proxy, so a supply
     /// before resume reverts. (Here we re-pause to observe it, since setUp resumes.)
     function testRevertSupplyWhilePaused() public {
-        if (!isValidBlock() || !_marketReady()) vm.skip(true);
+        if (!isValidBlock() || !_marketReady()) {
+            vm.skip(true);
+            return;
+        }
 
         vm.prank(NODE_OPERATOR);
         morphoStrategy.pauseSupply();
@@ -137,7 +163,10 @@ contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
     }
 
     function testNormalSupplyFlow() public {
-        if (!isValidBlock() || !_marketReady()) vm.skip(true);
+        if (!isValidBlock() || !_marketReady()) {
+            vm.skip(true);
+            return;
+        }
         uint256 depositAmount = 1 ether;
 
         core.increaseBufferedEther(steth.totalSupply() * 1 / 100);
@@ -155,7 +184,10 @@ contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
     }
 
     function testBuildAndUnwindRoundTrip() public {
-        if (!isValidBlock() || !_marketReady()) vm.skip(true);
+        if (!isValidBlock() || !_marketReady()) {
+            vm.skip(true);
+            return;
+        }
 
         core.increaseBufferedEther(steth.totalSupply() * 5 / 100);
 
