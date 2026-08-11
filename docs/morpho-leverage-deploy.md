@@ -95,6 +95,18 @@ Leaving `LEVERAGE_FEATURE` paused while resuming only `SUPPLY_FEATURE` is a vali
 plain supply/exit work, but building leverage is disabled. Unwinding is **never** gated by
 `LEVERAGE_FEATURE`, so users can always deleverage — even mid-crisis with leverage paused.
 
+## Known limitation: no clean full close via `unwind`
+
+`unwind` repays by **assets** (`borrowWeth`). On real Morpho you cannot fully close a debt by assets:
+repaying the ceil-rounded full debt (`debtWethOf`) maps to *more shares than the position holds* and
+reverts (underflow). A clean 100% close requires repay-**by-shares**, which `unwind` does not expose.
+
+In practice: keepers **partial**-deleverage (repay < full debt) fine. A user wanting to exit fully
+should deleverage down to a small remainder, not to zero, or a future revision should add a
+repay-by-shares "close all" path. The unit tests cover partial and full unwind against the mock
+(where shares==assets 1:1, so the edge doesn't appear); the mainnet-fork integration test does a
+partial unwind for this reason.
+
 ## Out of scope (required before mainnet)
 
 The deleverage keeper, health monitoring, and liquidation protection are **not** part of this
