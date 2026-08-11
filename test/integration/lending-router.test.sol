@@ -115,6 +115,12 @@ contract LendingRouterIntegrationTest is StvStrategyPoolHarness {
 
         vm.prank(NODE_OPERATOR);
         router.resumeSupply();
+
+        // Absorb live-venue rounding: supplying to real Aave can leave the aToken balance one wei
+        // below the amount supplied, so a rebalance into Aave shows a 1-wei "loss". A tiny tolerance
+        // covers it — see docs/lending-router-deploy.md.
+        vm.prank(NODE_OPERATOR);
+        router.setRebalanceToleranceBps(1);
     }
 
     function _supply(address user, uint256 eth, uint16 venueId) internal returns (uint256 minted) {
@@ -142,13 +148,17 @@ contract LendingRouterIntegrationTest is StvStrategyPoolHarness {
     function testSelfRebalanceAaveToMorpho() public {
         if (!isValidBlock()) vm.skip(true);
 
-        uint256 a = _supply(USER1, 1 ether, VENUE_AAVE);
+        _supply(USER1, 1 ether, VENUE_AAVE);
+        // Size the move against the live aToken balance, not the minted amount: Aave's ray-math
+        // rounding can leave the balance one wei below what was supplied, and withdrawing more than
+        // the balance reverts inside Aave.
+        uint256 bal = router.venueBalanceOf(USER1, VENUE_AAVE);
 
         vm.prank(USER1);
-        router.rebalance(USER1, VENUE_AAVE, VENUE_MORPHO, a);
+        router.rebalance(USER1, VENUE_AAVE, VENUE_MORPHO, bal);
 
         assertEq(router.venueBalanceOf(USER1, VENUE_AAVE), 0, "aave drained");
-        assertEq(router.venueBalanceOf(USER1, VENUE_MORPHO), a, "moved to morpho");
+        assertEq(router.venueBalanceOf(USER1, VENUE_MORPHO), bal, "moved to morpho");
     }
 
     function testCrossVenueExit() public {
@@ -172,20 +182,23 @@ contract LendingRouterIntegrationTest is StvStrategyPoolHarness {
         vm.prank(NODE_OPERATOR);
         router.setMinRebalanceInterval(1 hours);
 
-        uint256 a = _supply(USER1, 1 ether, VENUE_AAVE);
+        _supply(USER1, 1 ether, VENUE_AAVE);
+        uint256 bal = router.venueBalanceOf(USER1, VENUE_AAVE); // live balance (see rebalance test)
 
         uint256 t0 = block.timestamp;
         vm.prank(keeper);
-        router.rebalance(USER1, VENUE_AAVE, VENUE_MORPHO, a);
+        router.rebalance(USER1, VENUE_AAVE, VENUE_MORPHO, bal);
 
+        // Morpho is exact 1:1, so the return leg can use the Morpho balance directly.
+        uint256 morphoBal = router.venueBalanceOf(USER1, VENUE_MORPHO);
         vm.prank(keeper);
         vm.expectRevert(abi.encodeWithSelector(LendingRouterStrategy.RebalanceCooldown.selector, USER1, t0 + 1 hours));
-        router.rebalance(USER1, VENUE_MORPHO, VENUE_AAVE, a);
+        router.rebalance(USER1, VENUE_MORPHO, VENUE_AAVE, morphoBal);
 
         vm.warp(t0 + 1 hours);
         vm.prank(keeper);
-        router.rebalance(USER1, VENUE_MORPHO, VENUE_AAVE, a);
-        assertEq(router.venueBalanceOf(USER1, VENUE_AAVE), a);
+        router.rebalance(USER1, VENUE_MORPHO, VENUE_AAVE, morphoBal);
+        assertApproxEqAbs(router.venueBalanceOf(USER1, VENUE_AAVE), morphoBal, 1, "back on aave");
     }
 
     function testRevertSupplyWhilePaused() public {
