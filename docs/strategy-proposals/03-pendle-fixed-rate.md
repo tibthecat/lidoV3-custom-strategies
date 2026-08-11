@@ -3,6 +3,9 @@
 **Congruent:** yes *at maturity only* · **Exit:** sync (market sell) or async (maturity redeem) ·
 **Oracle:** partial · **Risk:** medium · **Effort:** M (1–3 wks)
 
+**Status: BLOCKED (as of 2026-08-11)** — live PT-wstETH mainnet liquidity fails the depth bar this doc
+itself sets (open question 4). Do not start implementation until that's rechecked and passes.
+
 ---
 
 ## Description
@@ -153,12 +156,23 @@ EXPIRY() / isExpired()
 3. **Should the pool cap minting for this strategy?** Because pre-maturity exit can be short against
    the debt, a lower minting cap than the congruent strategies would be prudent. Is per-strategy
    minting capacity something you'd want to add (it isn't in the pool today)?
-4. **Is there a live Pendle wstETH market with enough depth for your target TVL?** Partially
-   answered since the first draft: Pendle does run concentrated markets for major LSTs including
-   wstETH, so the integration target exists. What I could *not* verify from public sources is
-   current **pool depth and active maturities** — and depth is what determines entry slippage and
-   whether early exit is viable at all. Check `app.pendle.finance` for the live wstETH markets before
-   committing effort; this proposal is worthless without adequate depth.
+4. **Is there a live Pendle wstETH market with enough depth for your target TVL?**
+   `RESOLVED — NO, as of 2026-08-11.` Checked `app.pendle.finance` directly (chain 1 / Ethereum
+   mainnet). Two PT-wstETH markets exist:
+   - **27 Aug 2026** expiry — 15 days left at time of check. Not a viable integration target: build
+     time alone would eat most or all of its remaining life.
+   - **30 Dec 2027** expiry — 505 days left, the only one with runway. Total liquidity $3.47M, TVL
+     $3.83M, but **±10% price-impact depth is only $53,338** — a single mid-five-figure trade moves
+     the price 10%. 24h volume was **$0**. The market's own UI was showing a live banner: *"The
+     market is out of its intended range (3.00%–7.25%). Please place limit orders to continue trading
+     effectively"* — ordinary AMM swaps were already degraded. Implied (fixed) APY was ~2.04%, close
+     to or below plain floating stETH staking, so there's little rate premium on offer either.
+   - For scale: the stablecoin PT markets on the same page (AUSD, sUSDe, strUSD) had $8M–$89M of
+     ±10% depth — PT-wstETH depth is roughly two orders of magnitude below that.
+   - **Conclusion: this proposal is not worth building today.** Per this doc's own bar ("worthless
+     without adequate depth"), the gate fails. Re-check `app.pendle.finance` before reviving this —
+     either a new, longer-dated wstETH market needs to launch with real liquidity, or depth on the
+     Dec 2027 market needs to grow substantially.
 5. **PT-sUSDe as a second deployment?** Per the absorbed-proposal note above — same contract,
    different market, non-congruent, lower cap. Worth doing only after PT-wstETH is live, and only if
    there's demand for dollar-denominated yield. Do you want it scoped now or deferred entirely?

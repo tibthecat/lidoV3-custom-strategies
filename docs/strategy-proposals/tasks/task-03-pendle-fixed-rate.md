@@ -1,5 +1,9 @@
 # Task: implement `PendlePTStrategy` — fixed-rate wstETH via Pendle Principal Tokens
 
+**STATUS: BLOCKED as of 2026-08-11 — do not start implementation.** Step 0 was run and failed the
+depth bar; see the result logged at the end of that section. Re-run Step 0 before picking this task
+back up, and only proceed if it passes.
+
 Implement a new strategy for this repo that gives users a **fixed** wstETH-denominated yield by
 buying Pendle Principal Tokens (PT) at a discount and holding to maturity.
 
@@ -15,6 +19,18 @@ whether early exit is viable at all.
 Check `app.pendle.finance` for live PT-wstETH markets. Report back: which maturities are active, the
 TVL/liquidity in each, and the implied fixed APY. **If there is no market with depth adequate for the
 target TVL, stop and tell me — this strategy is not worth building without it.**
+
+> **RESULT (checked 2026-08-11, chain 1 / Ethereum mainnet):** Two PT-wstETH markets exist.
+> - **27 Aug 2026** expiry — 15 days left at check time; not viable, matures before/around when
+>   implementation would finish.
+> - **30 Dec 2027** expiry — 505 days left, the only one with runway. Total liquidity $3.47M, TVL
+>   $3.83M, but **±10% price-impact depth was only $53,338** with **$0 24h volume**, and the market's
+>   own UI showed a live "out of intended range, use limit orders" banner — normal AMM swaps were
+>   already degraded. Implied fixed APY ~2.04%. For comparison, stablecoin PT markets on the same page
+>   (AUSD, sUSDe, strUSD) had $8M–$89M of ±10% depth — two orders of magnitude more.
+> - **Gate failed. Work stopped here — no Solidity was written.** Re-check `app.pendle.finance`
+>   before resuming; either a new longer-dated wstETH market needs to launch with real liquidity, or
+>   depth on the Dec 2027 market needs to grow substantially.
 
 ## Mechanism
 

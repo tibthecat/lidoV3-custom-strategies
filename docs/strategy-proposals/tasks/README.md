@@ -7,7 +7,7 @@ session opened in this repo. No preamble to strip.
 |---|---|---|---|
 | [task-01-morpho-leverage.md](task-01-morpho-leverage.md) | Morpho Blue leverage | Ready | none |
 | [task-02-lending-router.md](task-02-lending-router.md) | Multi-venue lending router | **Ready — start here** | none |
-| [task-03-pendle-fixed-rate.md](task-03-pendle-fixed-rate.md) | Pendle PT fixed-rate | Ready | market-depth check (in prompt) |
+| [task-03-pendle-fixed-rate.md](task-03-pendle-fixed-rate.md) | Pendle PT fixed-rate | **Blocked** | market-depth check failed 2026-08-11 (see task file) |
 | [task-04-curve-lp.md](task-04-curve-lp.md) | Curve wstETH/ETH LP | **Gated** | fee-vs-emissions data check (in prompt) |
 | [task-05-symbiotic.md](task-05-symbiotic.md) | Symbiotic collateral (V1) | Ready | none |
 | [task-06-composite.md](task-06-composite.md) | Composite meta-strategy | Ready | needs ≥2 children built first |
@@ -29,10 +29,12 @@ constraints.
 
 ## Suggested order
 
-`02 → 01 → 05 → 03 → 06 → 04`
+`02 → 01 → 05 → 06 → 04`
 
 02 first: lowest risk, and it builds the venue-adapter pattern that 06 reuses. 04 last because it's
-the only one gated on data that might say "don't build this."
+gated on data that might say "don't build this." **03 is currently blocked** (its own market-depth
+check, run 2026-08-11, failed — see its task file) and is dropped from the active order until
+that's rechecked and passes.
 
 ## Shared prerequisite (not yet a task file)
 
