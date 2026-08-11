@@ -10,6 +10,13 @@ import {LendingRouterStrategyFactory} from "src/factories/LendingRouterStrategyF
 ///         alongside the other strategy factories. The factory is venue-agnostic — the venue
 ///         adapters are deployed separately (see DeployLendingRouterAdapters.s.sol) and handed to the
 ///         strategy through `strategyDeployBytes` at Factory.createPoolStart time.
+///
+/// @dev 🚨 GO-LIVE: the deployed LendingRouterStrategy ships PAUSED. `initialize()` re-pauses
+///      SUPPLY_FEATURE on the proxy, and NOTHING in src/ grants SUPPLY_RESUME_ROLE — so every
+///      `supply` reverts until the pool timelock (DEFAULT_ADMIN_ROLE) grants SUPPLY_RESUME_ROLE to a
+///      resumer and that resumer calls `resumeSupply()`. Venues seeded via `initialAdapters` are live
+///      the moment supply is resumed; no post-deploy `addVenue` is needed for the launch pair.
+///      See docs/lending-router-deploy.md for the full runbook.
 contract DeployLendingRouterStrategyFactory is Script {
     function _carry(string memory existing, string memory key) internal returns (bool) {
         try vm.parseJsonAddress(existing, string(abi.encodePacked("$.factories.", key))) returns (address a) {
