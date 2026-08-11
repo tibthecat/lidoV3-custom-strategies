@@ -57,7 +57,8 @@ contract StvPoolHarness is Test {
         MELLOW,
         AAVE,
         AAVE_LEVERAGE,
-        MORPHO_LEVERAGE
+        MORPHO_LEVERAGE,
+        LENDING_ROUTER
     }
 
     /// @dev MorphoLeverageStrategyFactory pins the market and its periphery at factory-deploy time;
@@ -157,6 +158,58 @@ contract StvPoolHarness is Test {
         );
     }
 
+    /// @dev Selects and deploys the strategy factory for `strategyKind`, returning the factory
+    /// address (0 for NONE) and its `strategyDeployBytes`. Kept out of _deployWrapperSystem so the
+    /// per-branch decode locals don't inflate that function's stack frame.
+    /// @dev `internal virtual` (not `private`) on purpose: with via_ir the compiler inlines a
+    /// single-use private helper back into its caller, which reinflates _deployWrapperSystem's stack
+    /// frame and hits "stack too deep". A virtual function is not inlined, keeping the frame small.
+    function _selectStrategyFactory(StrategyKind strategyKind, bytes memory deployParams)
+        internal
+        virtual
+        returns (address strategyFactoryAddress, bytes memory strategyDeployBytes)
+    {
+        if (strategyKind == StrategyKind.GGV) {
+            (address ggvTeller, address ggvBoringQueue) = abi.decode(deployParams, (address, address));
+            strategyFactoryAddress = address(new GGVStrategyFactory(ggvTeller, ggvBoringQueue));
+        } else if (strategyKind == StrategyKind.MELLOW) {
+            (
+                address vault,
+                address syncDepositQueue,
+                address asyncDepositQueue,
+                address asyncRedeemQueue,
+                bool allowListEnabled
+            ) = abi.decode(deployParams, (address, address, address, address, bool));
+            strategyDeployBytes = abi.encode(allowListEnabled);
+
+            address mellowFactoryEnv = vm.envOr("MELLOW_STRATEGY_FACTORY", address(0));
+            if (mellowFactoryEnv != address(0)) {
+                strategyFactoryAddress = mellowFactoryEnv;
+                console.log("Using predeployed factory from MELLOW_STRATEGY_FACTORY", strategyFactoryAddress);
+            } else {
+                strategyFactoryAddress =
+                    address(new MellowStrategyFactory(vault, syncDepositQueue, asyncDepositQueue, asyncRedeemQueue));
+            }
+        } else if (strategyKind == StrategyKind.AAVE) {
+            (address aavePool, address aToken, bool allowListEnabled) =
+                abi.decode(deployParams, (address, address, bool));
+            strategyDeployBytes = abi.encode(allowListEnabled);
+            strategyFactoryAddress = address(new AaveStrategyFactory(aavePool, aToken));
+        } else if (strategyKind == StrategyKind.AAVE_LEVERAGE) {
+            AaveLeverageDeployParams memory p = abi.decode(deployParams, (AaveLeverageDeployParams));
+            strategyDeployBytes = abi.encode(p.allowListEnabled, p.minHealthFactorWad);
+            strategyFactoryAddress = address(
+                new AaveLeverageStrategyFactory(
+                    p.aavePool, p.aToken, p.weth, p.debtWeth, p.swapAdapter, p.eModeCategoryId
+                )
+            );
+        } else if (strategyKind == StrategyKind.MORPHO_LEVERAGE) {
+            (strategyFactoryAddress, strategyDeployBytes) = _newMorphoLeverageFactory(deployParams);
+        }
+        // StrategyKind.NONE (and LENDING_ROUTER, which a derived harness must override this to
+        // handle): strategyFactoryAddress remains address(0).
+    }
+
     function _deployWrapperSystem(DeploymentConfig memory config) internal returns (WrapperContext memory) {
         require(address(core) != address(0), "CoreHarness not initialized");
         address owner = config.owner == address(0) ? config.nodeOperator : config.owner;
@@ -199,47 +252,9 @@ contract StvPoolHarness is Test {
             executor: config.timelockExecutor == address(0) ? owner : config.timelockExecutor
         });
 
-        address strategyFactoryAddress = address(0);
-        bytes memory strategyDeployBytes;
-        if (config.strategyKind == StrategyKind.GGV) {
-            (address ggvTeller, address ggvBoringQueue) = abi.decode(config.deployParams, (address, address));
-            strategyFactoryAddress = address(new GGVStrategyFactory(ggvTeller, ggvBoringQueue));
-        } else if (config.strategyKind == StrategyKind.MELLOW) {
-            (
-                address vault,
-                address syncDepositQueue,
-                address asyncDepositQueue,
-                address asyncRedeemQueue,
-                bool allowListEnabled
-            ) = abi.decode(config.deployParams, (address, address, address, address, bool));
-            strategyDeployBytes = abi.encode(allowListEnabled);
-
-            address mellowFactoryEnv = vm.envOr("MELLOW_STRATEGY_FACTORY", address(0));
-            if (mellowFactoryEnv != address(0)) {
-                strategyFactoryAddress = mellowFactoryEnv;
-                console.log("Using predeployed factory from MELLOW_STRATEGY_FACTORY", strategyFactoryAddress);
-            } else {
-                strategyFactoryAddress =
-                    address(new MellowStrategyFactory(vault, syncDepositQueue, asyncDepositQueue, asyncRedeemQueue));
-            }
-        } else if (config.strategyKind == StrategyKind.AAVE) {
-            (address aavePool, address aToken, bool allowListEnabled) =
-                abi.decode(config.deployParams, (address, address, bool));
-            strategyDeployBytes = abi.encode(allowListEnabled);
-            strategyFactoryAddress = address(new AaveStrategyFactory(aavePool, aToken));
-        } else if (config.strategyKind == StrategyKind.AAVE_LEVERAGE) {
-            AaveLeverageDeployParams memory p = abi.decode(config.deployParams, (AaveLeverageDeployParams));
-            strategyDeployBytes = abi.encode(p.allowListEnabled, p.minHealthFactorWad);
-            strategyFactoryAddress = address(
-                new AaveLeverageStrategyFactory(
-                    p.aavePool, p.aToken, p.weth, p.debtWeth, p.swapAdapter, p.eModeCategoryId
-                )
-            );
-        } else if (config.strategyKind == StrategyKind.MORPHO_LEVERAGE) {
-            // Extracted into a helper to keep _deployWrapperSystem's stack frame under the limit.
-            (strategyFactoryAddress, strategyDeployBytes) = _newMorphoLeverageFactory(config.deployParams);
-        }
-        // StrategyKind.NONE: strategyFactoryAddress remains address(0)
+        // Extracted into a helper so its per-branch locals stay out of this function's stack frame.
+        (address strategyFactoryAddress, bytes memory strategyDeployBytes) =
+            _selectStrategyFactory(config.strategyKind, config.deployParams);
 
         vm.startPrank(config.nodeOperator);
         Factory.PoolIntermediate memory intermediate = factory.createPoolStart(
