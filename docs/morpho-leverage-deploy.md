@@ -95,17 +95,20 @@ Leaving `LEVERAGE_FEATURE` paused while resuming only `SUPPLY_FEATURE` is a vali
 plain supply/exit work, but building leverage is disabled. Unwinding is **never** gated by
 `LEVERAGE_FEATURE`, so users can always deleverage — even mid-crisis with leverage paused.
 
-## Known limitation: no clean full close via `unwind`
+## Unwinding: partial vs. full close
 
-`unwind` repays by **assets** (`borrowWeth`). On real Morpho you cannot fully close a debt by assets:
-repaying the ceil-rounded full debt (`debtWethOf`) maps to *more shares than the position holds* and
-reverts (underflow). A clean 100% close requires repay-**by-shares**, which `unwind` does not expose.
+`unwind(collateralToWithdraw, p)` deleverages. Two modes:
 
-In practice: keepers **partial**-deleverage (repay < full debt) fine. A user wanting to exit fully
-should deleverage down to a small remainder, not to zero, or a future revision should add a
-repay-by-shares "close all" path. The unit tests cover partial and full unwind against the mock
-(where shares==assets 1:1, so the edge doesn't appear); the mainnet-fork integration test does a
-partial unwind for this reason.
+- **Partial** — set `p.borrowWeth` to the WETH amount to repay. Repays by assets, withdraws
+  `collateralToWithdraw`, swaps `p.wstethToSwap` back to WETH to fund the repay, returns the rest.
+- **Full close** — set `p.borrowWeth = type(uint256).max`. This repays the position's entire
+  `borrowShares` **by shares**, the only way to clear a Morpho debt to exactly zero: repaying the
+  ceil-rounded full debt *by assets* maps to more shares than the position holds and reverts
+  (underflow). Size `p.wstethToSwap` / `p.minSwapOut` against `debtWethOf` (what Morpho will pull),
+  and pass the full collateral as `collateralToWithdraw` — it's withdrawable once the debt is zero.
+
+Both are covered by unit tests (mock) and mainnet-fork integration tests
+(`testBuildAndPartialUnwind`, `testBuildAndFullClose`).
 
 ## Out of scope (required before mainnet)
 

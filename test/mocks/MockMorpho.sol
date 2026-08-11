@@ -99,24 +99,25 @@ contract MockMorpho is IMorpho {
     function repay(
         MarketParams memory marketParams,
         uint256 assets,
-        uint256, /* shares */
+        uint256 shares,
         address onBehalf,
         bytes memory data
-    )
-        external
-        returns (uint256 assetsRepaid, uint256 sharesRepaid)
-    {
+    ) external returns (uint256 assetsRepaid, uint256 sharesRepaid) {
+        // Shares == assets 1:1 in this mock. Callers pass either assets (partial) or shares
+        // (close-all); the amount actually repaid/pulled is whichever was supplied.
+        uint256 repaid = assets != 0 ? assets : shares;
+
         Id id = _id(marketParams);
-        _position[id][onBehalf].borrowShares -= uint128(assets);
-        _market[id].totalBorrowAssets -= uint128(assets);
-        _market[id].totalBorrowShares -= uint128(assets);
+        _position[id][onBehalf].borrowShares -= uint128(repaid);
+        _market[id].totalBorrowAssets -= uint128(repaid);
+        _market[id].totalBorrowShares -= uint128(repaid);
 
         if (data.length > 0) {
-            IMorphoRepayCallback(msg.sender).onMorphoRepay(assets, data);
+            IMorphoRepayCallback(msg.sender).onMorphoRepay(repaid, data);
         }
 
-        _pull(marketParams.loanToken, assets);
-        return (assets, assets);
+        _pull(marketParams.loanToken, repaid);
+        return (repaid, repaid);
     }
 
     // ---- lending (loan token) — minimal, unused by the leverage strategy ----

@@ -208,6 +208,44 @@ contract MorphoLeverageStrategyLeverageTest is SetupMorphoLeverageStrategy {
         _assertNoResidue();
     }
 
+    function test_Unwind_CloseAllBySharesFullyClears() public {
+        (uint256 base, uint256 levered) = _build(alice, 20 ether);
+        uint256 collateral = strategy.wstethOf(alice);
+        uint256 debt = strategy.debtWethOf(alice);
+        assertEq(debt, 20 ether);
+        assertEq(collateral, base + levered);
+
+        uint256 swap = _wstethToCover(debt);
+        MorphoLeverageStrategy.LeverageParams memory p = MorphoLeverageStrategy.LeverageParams({
+            borrowWeth: type(uint256).max, // close-all sentinel: repay the full position by shares
+            wstethToMintFromBorrow: 0,
+            wstethToSwap: swap,
+            minSwapOut: debt,
+            minCollateralAfter: 0,
+            maxDebtAfter: 0,
+            deadline: block.timestamp
+        });
+
+        vm.prank(alice);
+        strategy.unwind(collateral, p);
+
+        assertEq(strategy.debtWethOf(alice), 0, "debt fully closed");
+        assertEq(strategy.wstethOf(alice), 0, "all collateral withdrawn");
+        assertEq(wsteth.balanceOf(_forwarderOf(alice)), collateral - swap, "un-swapped wstETH returned");
+        _assertNoResidue();
+    }
+
+    function test_Unwind_CloseAllRevertsWhenNoDebt() public {
+        // A base (unlevered) position has no debt; close-all has nothing to repay.
+        _openBasePosition(alice, 10 ether);
+        MorphoLeverageStrategy.LeverageParams memory p;
+        p.borrowWeth = type(uint256).max;
+        p.deadline = block.timestamp;
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(MorphoLeverageStrategy.ZeroArgument.selector, "borrowShares"));
+        strategy.unwind(1 ether, p);
+    }
+
     function test_Unwind_RevertOnSlippageFloor() public {
         _build(alice, 20 ether);
 

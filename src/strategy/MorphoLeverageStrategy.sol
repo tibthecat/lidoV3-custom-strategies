@@ -530,6 +530,12 @@ contract MorphoLeverageStrategy is
      * cover the repay), and leaves that WETH for Morpho to pull. Any WETH the swap over-recovered and
      * the un-swapped wstETH are swept back to the forwarder. NOT gated by LEVERAGE_FEATURE — a user
      * can always deleverage.
+     *
+     * CLOSE-ALL: set `p.borrowWeth == type(uint256).max` to fully close the position. Repaying by
+     * assets cannot clear a Morpho debt to zero — the ceil-rounded full debt maps to more shares than
+     * the position holds and underflows — so a full close repays the forwarder's entire `borrowShares`
+     * directly. Size `p.wstethToSwap` / `p.minSwapOut` against the current debt (see debtWethOf), which
+     * is the amount Morpho will actually pull.
      * @param collateralToWithdraw wstETH collateral to withdraw from Morpho (>= p.wstethToSwap).
      * @param p Unwind sizing + post-conditions (see LeverageParams).
      */
@@ -543,12 +549,21 @@ contract MorphoLeverageStrategy is
         IStrategyCallForwarder fwd = _getOrCreateCallForwarder(user);
         address forwarder = address(fwd);
 
+        // Close-all repays by shares (see NatSpec); a partial unwind repays by assets.
+        uint256 repayAssets = p.borrowWeth;
+        uint256 repayShares = 0;
+        if (p.borrowWeth == type(uint256).max) {
+            repayShares = uint256(MORPHO.position(MARKET_ID, forwarder).borrowShares);
+            if (repayShares == 0) revert ZeroArgument("borrowShares");
+            repayAssets = 0;
+        }
+
         MorphoLeverageStrategyStorage storage $ = _getStorage();
         $.currentOp = OP_UNWIND;
-        MORPHO.repay(
+        (uint256 repaidAssets,) = MORPHO.repay(
             _marketParams(),
-            p.borrowWeth,
-            0,
+            repayAssets,
+            repayShares,
             forwarder,
             abi.encode(forwarder, collateralToWithdraw, p.wstethToSwap, p.minSwapOut)
         );
@@ -565,7 +580,7 @@ contract MorphoLeverageStrategy is
 
         _assertNoStrategyResidue();
         _checkPostConditions(forwarder, p.minCollateralAfter, p.maxDebtAfter);
-        emit LeverageUnwound(user, p.borrowWeth, collateralToWithdraw);
+        emit LeverageUnwound(user, repaidAssets, collateralToWithdraw);
     }
 
     /// @inheritdoc IMorphoRepayCallback

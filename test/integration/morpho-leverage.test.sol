@@ -183,21 +183,16 @@ contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
         assertEq(morphoStrategy.wstethOf(address(morphoStrategy)), 0, "no residue on strategy");
     }
 
-    function testBuildAndPartialUnwind() public {
-        if (!isValidBlock() || !_marketReady()) {
-            vm.skip(true);
-            return;
-        }
-
+    /// @dev Opens a base position and builds a modest 1-WETH leverage loop for USER1, with the build
+    /// post-conditions asserted. Shared by the partial-unwind and full-close tests.
+    function _buildLeveredPosition() internal {
         core.increaseBufferedEther(steth.totalSupply() * 5 / 100);
 
-        // Base position.
         uint256 baseEth = 2 ether;
         uint256 base = pool.remainingMintingCapacitySharesOf(USER1, baseEth);
         vm.prank(USER1);
         morphoStrategy.supply{value: baseEth}(address(0), base, new bytes(0));
 
-        // Build a modest leverage loop.
         uint256 borrowWeth = 1 ether;
         uint256 levered = pool.remainingMintingCapacitySharesOf(USER1, borrowWeth);
         MorphoLeverageStrategy.LeverageParams memory pb = MorphoLeverageStrategy.LeverageParams({
@@ -218,13 +213,19 @@ contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
         assertApproxEqAbs(morphoStrategy.debtWethOf(USER1), borrowWeth, 1, "debt equals borrow");
         assertGt(morphoStrategy.healthFactorOf(USER1), 1e18, "levered position healthy");
         assertEq(morphoStrategy.wstethOf(address(morphoStrategy)), 0, "no wstETH residue");
+    }
 
-        // Partial deleverage. NOTE: a *full* close via repay-by-assets is not possible on real
-        // Morpho — repaying the ceil-rounded full debt maps to more shares than the position holds
-        // and underflows; a clean 100% close would need repay-by-shares, which unwind() does not
-        // expose (see the deploy README's out-of-scope note). So this repays ~half and withdraws a
-        // matching chunk, exercising the whole repay-callback -> withdrawCollateral -> swap -> settle
-        // path against the real market.
+    function testBuildAndPartialUnwind() public {
+        if (!isValidBlock() || !_marketReady()) {
+            vm.skip(true);
+            return;
+        }
+
+        _buildLeveredPosition();
+
+        // Partial deleverage: repay ~half and withdraw a matching chunk, exercising the whole
+        // repay-callback -> withdrawCollateral -> swap -> settle path against the real market. (A full
+        // close needs the close-all/by-shares path — see testBuildAndFullClose.)
         uint256 debtBefore = morphoStrategy.debtWethOf(USER1);
         uint256 collBefore = morphoStrategy.wstethOf(USER1);
 
@@ -249,6 +250,38 @@ contract MorphoLeverageIntegrationTest is StvStrategyPoolHarness {
         assertApproxEqAbs(morphoStrategy.wstethOf(USER1), collBefore - withdraw, 2, "collateral reduced by withdrawal");
         // The strategy retains nothing — unwind() asserts this internally, re-checked here.
         assertEq(morphoStrategy.wstethOf(address(morphoStrategy)), 0, "no wstETH residue after unwind");
+        assertGt(wsteth.balanceOf(_forwarder()), 0, "un-swapped wstETH returned to forwarder");
+    }
+
+    /// @dev The close-all path (borrowWeth == max): repays the full position by shares — the only way
+    /// to clear a Morpho debt to zero — then withdraws all collateral (healthy once debt is 0).
+    function testBuildAndFullClose() public {
+        if (!isValidBlock() || !_marketReady()) {
+            vm.skip(true);
+            return;
+        }
+
+        _buildLeveredPosition();
+
+        uint256 debtBefore = morphoStrategy.debtWethOf(USER1);
+        uint256 collBefore = morphoStrategy.wstethOf(USER1);
+        uint256 swap = (debtBefore * 1e27 / (wsteth.stEthPerToken() * 1e9)) * 105 / 100; // gross up for fee+margin
+
+        MorphoLeverageStrategy.LeverageParams memory pu = MorphoLeverageStrategy.LeverageParams({
+            borrowWeth: type(uint256).max, // close-all
+            wstethToMintFromBorrow: 0,
+            wstethToSwap: swap,
+            minSwapOut: debtBefore,
+            minCollateralAfter: 0,
+            maxDebtAfter: 0, // fully closed
+            deadline: block.timestamp
+        });
+        vm.prank(USER1);
+        morphoStrategy.unwind(collBefore, pu);
+
+        assertEq(morphoStrategy.debtWethOf(USER1), 0, "debt fully closed");
+        assertEq(morphoStrategy.wstethOf(USER1), 0, "all collateral withdrawn");
+        assertEq(morphoStrategy.wstethOf(address(morphoStrategy)), 0, "no wstETH residue after full close");
         assertGt(wsteth.balanceOf(_forwarder()), 0, "un-swapped wstETH returned to forwarder");
     }
 
