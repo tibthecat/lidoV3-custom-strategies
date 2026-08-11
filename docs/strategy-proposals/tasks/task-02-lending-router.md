@@ -26,6 +26,22 @@ rails. This matches the codebase's existing aversion to on-chain oracles and rat
 - `DECIDED:` **Users can always rebalance their own position without a role.** `REBALANCE_ROLE` is
   only required to rebalance *someone else's* position (the keeper case).
 - `DECIDED:` **No automatic rate comparison on-chain.** Do not read or compare venue APYs in Solidity.
+- `DECIDED:` **Rebalance gas is operator-subsidised; the contract does not charge for it.** The
+  operator runs the `REBALANCE_ROLE` keeper as an ordinary funded EOA/relayer, and gas is paid the
+  normal EVM way by whoever calls `rebalance`/`rebalanceBatch`. This needs **zero new contract
+  logic** — no fee, no skim, no reimbursement accounting. Rejected alternatives: (a) user-pays-only,
+  which the proposal doc's own Disadvantages section already flags as degrading the strategy to
+  "whatever venue [the user] entered on" for most users — that defeats the reason to build a router
+  instead of shipping another `AaveStrategy`; (b) an on-chain fee/skim to fund a reimbursement pool,
+  which would make the contract reason about gas cost and reintroduces exactly the on-chain
+  rate/economic logic the "no automatic rate comparison" decision above deliberately avoids. No
+  strategy in this repo charges fees today (`AaveStrategy`, `MellowStrategy`, `GGVStrategy` all don't),
+  so this keeps `LendingRouterStrategy` consistent with that.
+  The one on-chain consequence: since the operator now eats keeper gas unconditionally, a
+  compromised or buggy keeper can grief the *operator's* budget by repeatedly rebalancing (the
+  "Trusted keeper" risk the proposal doc already flags). Bound it with a per-user cooldown on
+  **keeper-initiated** rebalances only — see architectural constraint 8 below. Self-rebalance
+  (`_msgSender() == user`) is exempt; a user can only grief themselves.
 
 ## Repo conventions you must follow
 
@@ -60,6 +76,12 @@ rails. This matches the codebase's existing aversion to on-chain oracles and rat
    guards only `_deposit` (`AllowList.sol:86`). Forwarders calling `mintWsteth` / `burnWsteth`
    therefore work without being allowlisted. Do not add allowlist plumbing for forwarders.
 7. Watch the 24KB contract size limit — there is a `contract-sizes` CI workflow.
+8. **Rate-limit keeper-initiated rebalances.** Add an admin-settable `minRebalanceInterval`
+   (`VENUE_MANAGER_ROLE`) and a `mapping(address user => uint256) lastKeeperRebalanceAt` in the
+   namespaced storage struct. Enforce the cooldown inside `rebalance`/`rebalanceBatch` only when
+   `_msgSender() != user`; self-service calls are exempt. This is the mitigation for the rebalance-gas
+   decision above — it caps a compromised keeper's ability to burn the operator's gas budget, not a
+   limiter on legitimate user activity.
 
 ## Scope — build this
 
@@ -87,7 +109,9 @@ rails. This matches the codebase's existing aversion to on-chain oracles and rat
   `FeaturePausable`, `StrategyCallForwarderRegistry`.
   - Namespaced storage: `mapping(uint16 => address) adapters`, `mapping(uint16 => bool) venueEnabled`,
     `uint16 defaultVenueId`, per-user active-venue tracking (a `uint256` bitmap is fine and cheap,
-    capping at 256 venues), and the `ExitRequest` mapping modelled on `AaveStrategy.sol:63-76`.
+    capping at 256 venues), the `ExitRequest` mapping modelled on `AaveStrategy.sol:63-76`, and
+    `uint256 minRebalanceInterval` + `mapping(address => uint256) lastKeeperRebalanceAt` for the
+    keeper cooldown (constraint 8).
   - Roles: `SUPPLY_PAUSE_ROLE` / `SUPPLY_RESUME_ROLE` as in `AaveStrategy`, plus
     `VENUE_MANAGER_ROLE` (timelock) and `REBALANCE_ROLE` (keeper).
 - `src/strategy/adapters/AaveVenueAdapter.sol` — a mechanical extraction of `AaveStrategy`'s existing
@@ -109,6 +133,7 @@ requestExitByWsteth(uint256 wsteth, bytes params) returns (bytes32);
 finalizeRequestExit(bytes32 requestId);                            // bookkeeping, Aave precedent
 addVenue(uint16 id, address adapter);                              // VENUE_MANAGER_ROLE
 setVenueEnabled(uint16 id, bool enabled);                          // VENUE_MANAGER_ROLE
+setMinRebalanceInterval(uint256 seconds);                          // VENUE_MANAGER_ROLE
 wstethOf(address user) view returns (uint256);                     // sum across active venues
 venueBalanceOf(address user, uint16 venueId) view returns (uint256);
 ```
@@ -141,6 +166,9 @@ does **not** exist; Aave is currently integration-tested only. Cover:
 - partial exit drawing across two venues
 - rebalance accounting; rebalance post-condition trips on a value-losing adapter
 - self-rebalance without `REBALANCE_ROLE` succeeds; rebalancing another user without it reverts
+- keeper-initiated rebalance of the same user within `minRebalanceInterval` reverts; self-rebalance is
+  exempt from the cooldown even if called back-to-back; `setMinRebalanceInterval` is
+  `VENUE_MANAGER_ROLE`-gated
 - exit from a disabled venue still works
 - adapter returning malformed calldata is handled (reverts, does not silently no-op)
 - exit request idempotency (`finalizeRequestExit` twice reverts)
