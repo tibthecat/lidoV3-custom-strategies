@@ -5,6 +5,7 @@ import {AllowList} from "src/AllowList.sol";
 import {StvStETHPool} from "src/StvStETHPool.sol";
 import {WithdrawalQueue} from "src/WithdrawalQueue.sol";
 
+import {ICompositeChild} from "src/interfaces/ICompositeChild.sol";
 import {IStrategy} from "src/interfaces/IStrategy.sol";
 import {IStrategyCallForwarder} from "src/interfaces/IStrategyCallForwarder.sol";
 import {IWstETH} from "src/interfaces/core/IWstETH.sol";
@@ -44,7 +45,7 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
  * - SUPPLY_PAUSE_ROLE / SUPPLY_RESUME_ROLE: control the supply feature.
  * - WITHDRAW_PAUSE_ROLE / WITHDRAW_RESUME_ROLE: control the exit-request feature.
  */
-contract SymbioticStrategy is IStrategy, AllowList, FeaturePausable, StrategyCallForwarderRegistry {
+contract SymbioticStrategy is IStrategy, ICompositeChild, AllowList, FeaturePausable, StrategyCallForwarderRegistry {
     // ================================================================================
     // CONSTANTS / ROLES
     // ================================================================================
@@ -397,6 +398,22 @@ contract SymbioticStrategy is IStrategy, AllowList, FeaturePausable, StrategyCal
      *      worst case is the full position. Surfaced for product-level risk disclosure.
      */
     function maxSlashableOf(address user) external view returns (uint256) {
+        return SYMBIOTIC_VAULT.activeBalanceOf(address(getStrategyCallForwarderAddress(user)));
+    }
+
+    // ================================================================================
+    // ICompositeChild
+    // ================================================================================
+
+    /// @inheritdoc ICompositeChild
+    /// @dev Epoch-bounded: an exit is queued into a vault epoch and only claimable once it elapses.
+    function exitModel() external pure returns (ExitModel) {
+        return ExitModel.Epoch;
+    }
+
+    /// @inheritdoc ICompositeChild
+    /// @dev The redeemable amount is the live, slashing-aware active balance (== {wstethOf}).
+    function previewRedeemWsteth(address user) external view returns (uint256) {
         return SYMBIOTIC_VAULT.activeBalanceOf(address(getStrategyCallForwarderAddress(user)));
     }
 

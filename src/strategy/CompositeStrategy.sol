@@ -20,11 +20,14 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
  *         (`Factory.createPoolStart` takes exactly one strategy factory) without touching `Factory`:
  *         from the factory's point of view the composite is just another `IStrategyFactory`.
  *
- * @dev MILESTONE 1: synchronous children only (`AaveStrategy` + `LendingRouterStrategy`). Every child
- *      exit settles inside `requestExitByWsteth`, so `finalizeRequestExit` is bookkeeping and there is
- *      no partial-settlement machinery to wait on. Milestone 2 adds async/epoch children and a
- *      settlement state machine; the storage (`ChildRequest.settled`, `settlementStatusOf`) is already
- *      shaped for it.
+ * @dev CHILDREN can be synchronous (`AaveStrategy`, `LendingRouterStrategy` — the exit settles inside
+ *      `requestExitByWsteth`) or asynchronous/epoch-bounded (`SymbioticStrategy` — the exit is queued
+ *      into a vault epoch and only claimable once it elapses). `finalizeRequestExit` runs a
+ *      partial-settlement state machine: it gates each child sub-request on `ICompositeChild.isClaimable`,
+ *      settles the ready ones, and leaves the rest for a later call — so an exit spanning a sync and an
+ *      epoch child settles the sync leg immediately and the epoch leg once its epoch matures.
+ *      `settlementStatusOf` reports (settled, total) sub-requests. (Milestone 1 shipped the sync path;
+ *      Milestone 2 added the async/epoch path — the storage and gating were shaped for it from the start.)
  *
  *      CUSTODY MODEL (option b, decided). The composite is "the user" from each child's perspective:
  *      the composite's per-user forwarder `forwarder_C` calls `child.supply(...)`, so each child sees

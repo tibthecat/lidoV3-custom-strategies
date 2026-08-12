@@ -15,8 +15,12 @@ main `Factory`'s point of view it is just another `IStrategyFactory`, so it lift
 one-strategy-per-pool limit without any change to `Factory`, the two-phase commitment hash, or the
 role grants.
 
-Milestone 1 composes **synchronous children only** — today `AaveStrategy` and `LendingRouterStrategy`.
-Every child exit settles inside `requestExitByWsteth`, so there is no partial-settlement waiting.
+Children can be **synchronous** (`AaveStrategy`, `LendingRouterStrategy` — the exit settles inside
+`requestExitByWsteth`) or **asynchronous / epoch-bounded** (`SymbioticStrategy` — the exit is queued
+into a vault epoch and only claimable once it elapses). `finalizeRequestExit` runs a partial-settlement
+state machine: it settles whichever child sub-requests are claimable now and leaves the rest for a
+later call, so an exit spanning a sync and an epoch child settles the sync leg immediately and the
+epoch leg once its epoch matures. `settlementStatusOf(id)` returns `(settled, total)` sub-requests.
 
 ## `strategyDeployBytes` encoding
 
@@ -87,6 +91,7 @@ The composite ships **paused**, and so do its children — with one wrinkle:
 | `CompositeStrategy` | **yes** | `initialize` re-pauses `SUPPLY_FEATURE` on the proxy |
 | `LendingRouterStrategy` child | **yes** | same — re-pauses in `initialize` |
 | `AaveStrategy` child | **no** | its constructor `_pauseFeature` never reaches the proxy, and `initialize` does not re-pause |
+| `SymbioticStrategy` child | **no** | same as `AaveStrategy` — ships unpaused |
 
 Nothing in `src/` grants `SUPPLY_RESUME_ROLE`. The pool timelock is `DEFAULT_ADMIN_ROLE` on the
 composite **and** on every child, so for each still-paused contract it must grant `SUPPLY_RESUME_ROLE`
@@ -102,9 +107,12 @@ Until this is done, every `supply` reverts with `SupplyFailed`.
 ## Operating notes (bake these into the product spec, not just the code)
 
 - **Exit latency is the max over children.** A composite is only fully exited once its slowest child
-  settles. In Milestone 1 every child is synchronous, so exits complete in the same transaction.
-  Adding an async/epoch child later (Milestone 2) makes the whole product async/epoch-bounded — that
-  is a product decision, not just a code change.
+  settles. A composite of synchronous children only (e.g. Aave + LendingRouter) exits in one
+  transaction. Including an epoch-bounded child (e.g. Symbiotic) makes the whole product epoch-bounded:
+  `finalizeRequestExit` settles the sync legs immediately and must be called again after the epoch
+  elapses to settle the epoch leg. `settlementStatusOf(id)` and `ICompositeChild.isClaimable` /
+  `claimableAt` let a front-end track and time the second finalize. This is a product decision (what
+  exit UX you advertise), not just a code path.
 - **Weight drift is accepted.** Children accrue at different rates, so realized weights diverge from
   the configured targets continuously. `setWeights` (`ALLOCATION_MANAGER_ROLE`, the timelock)
   reweights **new flow only** — existing positions are never moved between children (that is not
