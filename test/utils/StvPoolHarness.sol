@@ -59,7 +59,8 @@ contract StvPoolHarness is Test {
         AAVE_LEVERAGE,
         MORPHO_LEVERAGE,
         LENDING_ROUTER,
-        SYMBIOTIC
+        SYMBIOTIC,
+        COMPOSITE
     }
 
     /// @dev MorphoLeverageStrategyFactory pins the market and its periphery at factory-deploy time;
@@ -207,8 +208,8 @@ contract StvPoolHarness is Test {
         } else if (strategyKind == StrategyKind.MORPHO_LEVERAGE) {
             (strategyFactoryAddress, strategyDeployBytes) = _newMorphoLeverageFactory(deployParams);
         }
-        // StrategyKind.NONE (and LENDING_ROUTER, which a derived harness must override this to
-        // handle): strategyFactoryAddress remains address(0).
+        // StrategyKind.NONE (and LENDING_ROUTER / COMPOSITE, which a derived harness must override
+        // this to handle): strategyFactoryAddress remains address(0).
     }
 
     function _deployWrapperSystem(DeploymentConfig memory config) internal returns (WrapperContext memory) {

@@ -4,6 +4,7 @@ pragma solidity 0.8.30;
 import {AllowList} from "src/AllowList.sol";
 import {StvStETHPool} from "src/StvStETHPool.sol";
 import {WithdrawalQueue} from "src/WithdrawalQueue.sol";
+import {ICompositeChild} from "src/interfaces/ICompositeChild.sol";
 import {IStrategy} from "src/interfaces/IStrategy.sol";
 import {IStrategyCallForwarder} from "src/interfaces/IStrategyCallForwarder.sol";
 import {IWstETH} from "src/interfaces/core/IWstETH.sol";
@@ -43,7 +44,13 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
  *          timelock must grant SUPPLY_RESUME_ROLE and call `resumeSupply()` before the strategy
  *          works — nothing in src/ grants that role (documented in the deploy script).
  */
-contract LendingRouterStrategy is IStrategy, AllowList, FeaturePausable, StrategyCallForwarderRegistry {
+contract LendingRouterStrategy is
+    IStrategy,
+    ICompositeChild,
+    AllowList,
+    FeaturePausable,
+    StrategyCallForwarderRegistry
+{
     // ================================================================================
     // CONSTANTS / ROLES
     // ================================================================================
@@ -529,6 +536,30 @@ contract LendingRouterStrategy is IStrategy, AllowList, FeaturePausable, Strateg
     /// @notice Live wstETH the user holds in a single venue.
     function venueBalanceOf(address user, uint16 venueId) external view returns (uint256) {
         return _venueBalance(user, venueId);
+    }
+
+    // ================================================================================
+    // ICompositeChild
+    // ================================================================================
+
+    /// @inheritdoc ICompositeChild
+    /// @dev Lending-venue withdrawals are synchronous — see requestExitByWsteth.
+    function exitModel() external pure returns (ExitModel) {
+        return ExitModel.Sync;
+    }
+
+    /// @inheritdoc ICompositeChild
+    /// @dev Synchronous strategy: the redeemable amount is the live balance summed across venues.
+    function previewRedeemWsteth(address user) external view returns (uint256) {
+        return _wstethOf(_getStorage(), user, address(getStrategyCallForwarderAddress(user)));
+    }
+
+    /// @inheritdoc ICompositeChild
+    /// @dev The venue withdrawal already settled in requestExitByWsteth, so any live (non-finalized)
+    ///      request is claimable immediately.
+    function isClaimable(bytes32 requestId) external view returns (bool) {
+        ExitRequest storage request = _getStorage().exitRequests[requestId];
+        return request.user != address(0) && !request.finalized;
     }
 
     /// @notice Bitmap of the venue ids the user currently has a position in.

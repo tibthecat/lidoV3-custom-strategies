@@ -5,12 +5,13 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {AllowList} from "src/AllowList.sol";
 import {StvStETHPool} from "src/StvStETHPool.sol";
 import {WithdrawalQueue} from "src/WithdrawalQueue.sol";
-import {StrategyCallForwarderRegistry} from "src/strategy/StrategyCallForwarderRegistry.sol";
-import {IStrategyCallForwarder} from "src/interfaces/IStrategyCallForwarder.sol";
-import {FeaturePausable} from "src/utils/FeaturePausable.sol";
+import {ICompositeChild} from "src/interfaces/ICompositeChild.sol";
 import {IStrategy} from "src/interfaces/IStrategy.sol";
-import {IWstETH} from "src/interfaces/core/IWstETH.sol";
+import {IStrategyCallForwarder} from "src/interfaces/IStrategyCallForwarder.sol";
 import {IAavePool} from "src/interfaces/aave/IAavePool.sol";
+import {IWstETH} from "src/interfaces/core/IWstETH.sol";
+import {StrategyCallForwarderRegistry} from "src/strategy/StrategyCallForwarderRegistry.sol";
+import {FeaturePausable} from "src/utils/FeaturePausable.sol";
 
 /**
  * @title AaveStrategy
@@ -34,7 +35,7 @@ import {IAavePool} from "src/interfaces/aave/IAavePool.sol";
  *      live at AAVE_POOL. The aToken address for a given (pool, asset) pair is effectively a fixed
  *      deployment constant, so passing it in avoids that fragility entirely.
  */
-contract AaveStrategy is IStrategy, AllowList, FeaturePausable, StrategyCallForwarderRegistry {
+contract AaveStrategy is IStrategy, ICompositeChild, AllowList, FeaturePausable, StrategyCallForwarderRegistry {
     // ================================================================================
     // CONSTANTS / ROLES
     // ================================================================================
@@ -183,7 +184,9 @@ contract AaveStrategy is IStrategy, AllowList, FeaturePausable, StrategyCallForw
             );
             fwd.doCall(
                 address(AAVE_POOL),
-                abi.encodeWithSelector(AAVE_POOL.supply.selector, address(WSTETH), wstethToMint, address(fwd), uint16(0))
+                abi.encodeWithSelector(
+                    AAVE_POOL.supply.selector, address(WSTETH), wstethToMint, address(fwd), uint16(0)
+                )
             );
         }
 
@@ -205,14 +208,37 @@ contract AaveStrategy is IStrategy, AllowList, FeaturePausable, StrategyCallForw
         return StvStETHPool(payable(POOL)).balanceOf(address(getStrategyCallForwarderAddress(user)));
     }
 
+    // ================================================================================
+    // ICompositeChild
+    // ================================================================================
+
+    /// @inheritdoc ICompositeChild
+    /// @dev Aave's withdraw() is synchronous — see the exit-path notes below.
+    function exitModel() external pure returns (ExitModel) {
+        return ExitModel.Sync;
+    }
+
+    /// @inheritdoc ICompositeChild
+    /// @dev Synchronous strategy: the redeemable amount is exactly the live aWSTETH balance.
+    function previewRedeemWsteth(address user) external view returns (uint256) {
+        return A_WSTETH.balanceOf(address(getStrategyCallForwarderAddress(user)));
+    }
+
+    /// @inheritdoc ICompositeChild
+    /// @dev The Aave withdrawal already settled in requestExitByWsteth, so any live (non-finalized)
+    ///      request is claimable immediately.
+    function isClaimable(bytes32 requestId) external view returns (bool) {
+        ExitRequest storage request = _exitRequests[requestId];
+        return request.user != address(0) && !request.finalized;
+    }
+
     function mintedStethSharesOf(address user) external view returns (uint256) {
         return StvStETHPool(payable(POOL)).mintedStethSharesOf(address(getStrategyCallForwarderAddress(user)));
     }
 
     function remainingMintingCapacitySharesOf(address user, uint256 ethToFund) external view returns (uint256) {
-        return StvStETHPool(payable(POOL)).remainingMintingCapacitySharesOf(
-            address(getStrategyCallForwarderAddress(user)), ethToFund
-        );
+        return StvStETHPool(payable(POOL))
+            .remainingMintingCapacitySharesOf(address(getStrategyCallForwarderAddress(user)), ethToFund);
     }
 
     // ================================================================================
@@ -268,7 +294,8 @@ contract AaveStrategy is IStrategy, AllowList, FeaturePausable, StrategyCallForw
         IStrategyCallForwarder fwd = _getOrCreateCallForwarder(user);
 
         bytes memory result = fwd.doCall(
-            address(AAVE_POOL), abi.encodeWithSelector(AAVE_POOL.withdraw.selector, address(WSTETH), _wsteth, address(fwd))
+            address(AAVE_POOL),
+            abi.encodeWithSelector(AAVE_POOL.withdraw.selector, address(WSTETH), _wsteth, address(fwd))
         );
         uint256 withdrawn = abi.decode(result, (uint256));
 
