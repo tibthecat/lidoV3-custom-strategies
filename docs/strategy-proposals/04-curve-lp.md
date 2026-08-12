@@ -3,6 +3,21 @@
 **Congruent:** no (mild) · **Exit:** synchronous · **Oracle:** none required · **Risk:** medium ·
 **Effort:** M (1–3 wks) · **Recommendation:** build only if the fee data supports it — see §Verdict
 
+**Status: BLOCKED (as of 2026-08-12)** — the §Verdict data gate was run against live Curve mainnet
+data and **fails**, on two counts. (1) The rate-oraclised **wstETH/ETH** pool this doc is built around
+**does not exist** on mainnet — across all 382 Ethereum Curve pools, every wstETH pool pairs it with
+another LST (pufETH, rETH, sfrxETH, tBTC), never plain ETH. The only deep Lido ETH pool is the
+1:1-pegged **stETH/ETH** pair (no rate provider), which reintroduces the wstETH↔stETH unwrap step and
+removes the rate-provider mechanism the "Revised" note below hinges on. (2) Combined fee+emissions
+yield on that pool is ~**1.2–2%** today (ETH/stETH `0xDC24…`: $77.2M TVL, ~1.2% fee, ~0% CRV;
+stETH-ng `0x21E27…`: $18.6M TVL, ~1.36% fee, 0.25–0.61% CRV; **no live LDO incentive**), well below
+the ~3.8% available from simply lending wstETH via [02](02-lending-router.md). Do not start
+implementation until a live LDO/CRV incentive program, a negative lending-carry regime, or a
+materially better pool flips the gate — and re-target any revived version at **stETH/ETH + unwrap**,
+not wstETH/ETH.
+
+---
+
 > **Revised.** The first draft of this proposal claimed a *structural* bleed: that because wstETH
 > appreciates against ETH as staking rewards accrue, a correlated-pair LP continuously sells the
 > appreciating asset, and that this drift was the strategy's central risk. **That was wrong for a
