@@ -1,5 +1,21 @@
 # Task: implement `CompositeStrategy` — split one deposit across multiple child strategies
 
+> **STATUS: ✅ DONE — both milestones implemented, green, committed and pushed.**
+> - **Milestone 1 (synchronous children)** — commit `5f3c247`. `CompositeStrategy` + `ICompositeChild`
+>   + `CompositeStrategyFactory`, composing `AaveStrategy` + `LendingRouterStrategy`. Unit suite
+>   `test/unit/composite/` (19 tests), fork integration test `test/integration/composite.test.sol`,
+>   deploy script `script/DeployCompositeStrategyFactory.s.sol`, runbook `docs/composite-deploy.md`.
+> - **Milestone 2 (async/epoch children)** — commit `a868e6c`. `SymbioticStrategy` implements
+>   `ICompositeChild`; `test/unit/composite/CompositeAsync.test.sol` (7 tests) proves partial
+>   settlement (sync leg settles immediately, epoch leg after its vault epoch). The M1
+>   `finalizeRequestExit` already carried the partial-settlement state machine, so M2 was additive.
+> - Composite 26/26 green, `AaveStrategy`/`LendingRouterStrategy`/`SymbioticStrategy` suites unaffected,
+>   `forge build` + `forge fmt --check` clean, `CompositeStrategy` runtime 18,688 bytes (<24KB).
+> - Notable deviations from this spec (all deliberate): `ICompositeChild` is a **separate** interface
+>   rather than an extension of `IStrategy` (7 implementers now); constraint 7 resolved by routing all
+>   `depositETH` through the composite (children ship allowlist-disabled); child resume is idempotent
+>   because `AaveStrategy`/`SymbioticStrategy` ship unpaused.
+
 Implement a strategy for this repo that owns **no venue integration of its own** and instead splits a
 user's supply across N child strategies by configured weight, fanning exits back out. `IStrategy` in,
 `IStrategy` out — the composite pattern.
@@ -51,7 +67,8 @@ test bounding that dust; it is not a design constraint.
 - `DECIDED:` **Milestone 1 is congruent, synchronous children only** (`AaveStrategy` +
   `LendingRouterStrategy`). This version is independently shippable: aggregation is provable and there
   is no partial-settlement machinery. Milestone 2 adds async/epoch children and the settlement state
-  machine. **Do not start milestone 2 until milestone 1 is green.**
+  machine. **Do not start milestone 2 until milestone 1 is green.** — ✅ **DONE:** M1 shipped green at
+  `5f3c247`, M2 (added `SymbioticStrategy` as an epoch child) shipped green at `a868e6c`.
 - `DECIDED:` **Rebalance new flow only.** Do not move existing positions between children. Moving
   value from an epoch-bounded child to a synchronous one is not atomic — exit, wait, then supply, with
   funds idle and weights wrong in between. Weight drift between children is accepted and documented.
@@ -157,15 +174,17 @@ setChildEnabled(uint8 index, bool enabled);      // ALLOCATION_MANAGER_ROLE
 
 Plus `test/integration/composite.test.sol` with two live children on a forked chain.
 
-## Acceptance criteria
+## Acceptance criteria — all met ✅
 
-- Milestone 1 (sync children only) independently green and committed before milestone 2 starts.
-- `forge build` clean, `forge fmt --check` clean.
-- `FOUNDRY_PROFILE=test forge test --match-path 'test/unit/composite/*'` all green.
-- Contract under 24KB.
-- Constraint 7 (child allowlisting) explicitly resolved, with the choice documented in the header.
-- Deploy README documents: max-over-children exit latency, accepted weight drift, and the multi-step
-  unpause sequence for the composite plus every child.
+- [x] Milestone 1 (sync children only) independently green and committed before milestone 2 starts.
+  (M1 `5f3c247`, then M2 `a868e6c`.)
+- [x] `forge build` clean, `forge fmt --check` clean.
+- [x] `FOUNDRY_PROFILE=test forge test --match-path 'test/unit/composite/*'` all green (26 tests).
+- [x] Contract under 24KB (`CompositeStrategy` runtime 18,688 bytes).
+- [x] Constraint 7 (child allowlisting) explicitly resolved (route all `depositETH` through the
+  composite; children ship allowlist-disabled), documented in the `CompositeStrategy` header.
+- [x] Deploy README (`docs/composite-deploy.md`) documents max-over-children exit latency, accepted
+  weight drift, and the idempotent multi-step unpause sequence for the composite plus every child.
 
 ## Non-goals — do not build these
 
