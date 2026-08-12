@@ -58,7 +58,8 @@ contract StvPoolHarness is Test {
         AAVE,
         AAVE_LEVERAGE,
         MORPHO_LEVERAGE,
-        LENDING_ROUTER
+        LENDING_ROUTER,
+        SYMBIOTIC
     }
 
     /// @dev MorphoLeverageStrategyFactory pins the market and its periphery at factory-deploy time;
