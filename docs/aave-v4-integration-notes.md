@@ -16,6 +16,17 @@ architecture write-ups.
 task is **blocked** — v4 has no flash loan at all — and the economics currently argue against building
 it even after the blocker is worked around. See [§7](#7-verdict).
 
+> ### ⏸ Outcome: task-08 paused, 2026-08-13
+>
+> Owner's decision after reviewing these findings: **do not build M1 or M2.** The deciding point is
+> [§7](#m1--aavev4venueadapter-green-and-simpler-than-the-v3-adapter) — a supply-only Aave venue earns
+> structurally 0%, and that is equally true of the **Aave v3 venue already shipped**, so adding a second
+> one buys nothing. The migration-hedge argument was not enough on its own.
+>
+> This document stays as the completed Step 0. Whoever picks the task up later re-verifies against a
+> newer tag rather than repeating the research. **Un-pause on:** wstETH becoming borrowable on a v4
+> spoke, or v3 WETH borrow depth deteriorating enough to threaten the shipped leverage strategies.
+
 ---
 
 ## 1. Deployed topology

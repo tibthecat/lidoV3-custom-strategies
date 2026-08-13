@@ -45,9 +45,16 @@ Consequence: the interesting question is no longer "which venue pays most" (adap
 
 ## The list — 10 candidates, ranked
 
+> **Update 2026-08-13 (post-Step-0): A1 is PAUSED, and the reason invalidates part of this ranking.**
+> Source research for A1 found that **wstETH is a collateral-only asset on Aave in both v3 and v4**, so
+> a supply-only Aave venue earns structurally 0% — including the v3 one already shipped. v4 also has no
+> flash-loan primitive, and the carry is negative. Full write-up:
+> [`../aave-v4-integration-notes.md`](../aave-v4-integration-notes.md). Read the A1 and A2 sections
+> below with that correction in mind.
+
 | # | Candidate | Shape | Congruent | Oracle | Effort | Verdict |
 |---|---|---|---|---|---|---|
-| A1 | **Aave V4 adapter + e-mode spoke leverage** | adapter + strategy | Yes | No | M–L | **Build. Not optional.** |
+| A1 | **Aave V4 adapter + e-mode spoke leverage** | adapter + strategy | Yes | No | M–L | ~~Build. Not optional.~~ **Paused 2026-08-13** |
 | A2 | **Router venue pack — Euler v2, Spark, Fluid Lending** | 3 adapters | Yes | No | S | **Build.** |
 | A3 | **Fluid smart-collateral wstETH/ETH vault** | new strategy | Yes | No | M | **Build** — NFT gate checked, clears |
 | B1 | **Balancer v3 wstETH/WETH (StableSurge)** | new strategy | Mildly no | No | M | Replaces [04]; still fee-gated |
@@ -60,7 +67,29 @@ Consequence: the interesting question is no longer "which venue pays most" (adap
 
 \* Liquity is oracle-free for its own accounting, but `wstethOf()` on a BOLD-denominated position is not.
 
-### A1 — Aave V4 adapter + e-mode spoke leverage · **highest priority**
+### A1 — Aave V4 adapter + e-mode spoke leverage · ~~highest priority~~ **paused 2026-08-13**
+
+> **Outcome.** Step 0 was executed and the thesis below did not survive it. Three findings, all
+> source-verified against `aave/aave-v4@2524fe40` and mainnet block 25,747,165:
+>
+> 1. **The venue earns nothing, and neither does the v3 venue we already run.** wstETH is not borrowable
+>    on any v4 spoke (`borrowable == false` on all three), and on v3 `borrowingEnabled` (bit 58) reads
+>    `0` for wstETH. Since the strategy's wstETH asset and its stETH-share debt both track staking yield
+>    and cancel, the venue's supply APY is the whole return. On Aave that is zero, by design, in both
+>    versions. The "V3 surface we integrate against is the one liquidity is leaving" framing below is
+>    still true but much less consequential than it reads: what we would be preserving is a
+>    zero-yield collateral slot.
+> 2. **v4 ships no flash loan.** `rg -i flash` over the whole repo returns zero matches, so the leverage
+>    milestone's build leg has nothing to port onto.
+> 3. **The carry is negative**: stETH 2.20% APR vs 2.556% WETH borrow on the v4 Lido spoke (v3: 2.105%).
+>    The +1.1pp in [§Macro](#macro-context-two-facts-that-gate-the-whole-leverage-family) held on
+>    neither leg.
+>
+> The e-mode spoke *does* exist and is live and well-capitalised (Lido spoke, 95.5% CF, 5,204 wstETH of
+> headroom) — the architecture guess below was right. It is the economics that fail.
+>
+> **Un-pause on:** wstETH becoming borrowable on a v4 spoke, or v3 WETH borrow depth deteriorating
+> enough to threaten the shipped leverage strategies.
 
 Aave V4 went live on Ethereum mainnet **2026-03-30** with a hub-and-spoke architecture (3 Liquidity
 Hubs, 11 spokes), Lido among the launch partners, and dedicated **e-Mode spokes for price-correlated
@@ -92,7 +121,9 @@ Three adapters, one PR each, all congruent / sync-exit / oracle-free, all reusin
   irrelevant, and it's fine to ignore the EVC entirely.
 - **Spark (SparkLend)** — an Aave V3 fork, so in the best case `AaveVenueAdapter` is reusable with a
   different pool address and no new contract at all. Validated by Lido's own stRATEGY vault allocating
-  there.
+  there. **⚠️ Check `borrowingEnabled` on Spark's wstETH reserve before writing anything** — being an
+  Aave v3 fork, it may inherit the collateral-only wstETH configuration that makes the Aave venues pay
+  zero (see the A1 update above). If borrowing is off, drop Spark rather than ship a zero-yield adapter.
 - **Fluid Lending** — the plain `fToken` (ERC-4626) side of Fluid, separate from A3's vault product.
 
 Doing all three at once also makes the router's venue-selection and rebalancing logic actually earn
@@ -258,11 +289,25 @@ alongside A2.
 
 ## Recommended order
 
-**A1 (V4 adapter) → A2 (venue pack) + C4 (claims) → A1 (V4 leverage) → A3 (Fluid)**
+~~**A1 (V4 adapter) → A2 (venue pack) + C4 (claims) → A1 (V4 leverage) → A3 (Fluid)**~~
 
-Everything below that line is conditional on data that doesn't exist yet. If only one thing gets
-built this quarter, it's the Aave V4 adapter — that's the item where doing nothing actively loses
-ground.
+**Revised 2026-08-13, after A1's Step 0: A2 (venue pack) + C4 (claims) → A3 (Fluid). A1 is paused.**
+
+Everything below that line is conditional on data that doesn't exist yet.
+
+The A1 finding generalises into a **test every remaining venue candidate must pass first: is wstETH
+actually borrowable on the target market?** If it is not, the venue pays zero no matter how large or
+well-branded it is, because our wstETH asset nets against our stETH-share debt and only the venue's
+supply APY is left over. This kills the Aave venues in both versions, it is an open question for
+Spark and for Euler's escrow vaults (A2), and it is the reason
+[`MorphoVenueAdapter`](../../src/strategy/adapters/MorphoVenueAdapter.sol) — which supplies wstETH as
+a market's *loan token* — is the right precedent to copy rather than
+[`AaveVenueAdapter`](../../src/strategy/adapters/AaveVenueAdapter.sol).
+
+It also raises a question this pass did not ask: **what is the shipped Aave v3 venue actually
+contributing?** By the same arithmetic, approximately nothing. Worth a deliberate look at whether it
+should stay registered in the router — not urgent, and not a code change, but it should not keep being
+assumed to earn.
 
 Also still outstanding from the first pass and now wanted by more callers: **per-strategy minting
 caps** on `StvStETHPool` (a pool change, not a strategy change), and the **rate-aware entry gate** for

@@ -11,8 +11,8 @@ session opened in this repo. No preamble to strip.
 | [task-04-curve-lp.md](task-04-curve-lp.md) | Curve wstETH/ETH LP | **Superseded** | replaced by task-12 (no wstETH/ETH Curve pool exists) |
 | [task-05-symbiotic.md](task-05-symbiotic.md) | Symbiotic collateral (V1) | **Done** | — |
 | [task-06-composite.md](task-06-composite.md) | Composite meta-strategy | **Done** | — |
-| [task-08-aave-v4.md](task-08-aave-v4.md) | Aave v4 adapter + e-mode leverage | **Ready — start here** | none (task opens with a source-verification step) |
-| [task-09-router-venue-pack.md](task-09-router-venue-pack.md) | Euler v2 / Spark / Fluid Lending adapters | Ready | none |
+| [task-08-aave-v4.md](task-08-aave-v4.md) | Aave v4 adapter + e-mode leverage | **Paused** | Step 0 done 2026-08-13: Aave pays 0% on wstETH supply in *both* versions, v4 has no flash loan, carry negative. See `../../aave-v4-integration-notes.md` |
+| [task-09-router-venue-pack.md](task-09-router-venue-pack.md) | Euler v2 / Spark / Fluid Lending adapters | Ready — **start here** | none, but see the wstETH-borrowability warning below |
 | [task-10-fluid-smart-collateral.md](task-10-fluid-smart-collateral.md) | Fluid wstETH/ETH smart collateral | Ready | NFT gate checked 2026-08-13, clears |
 | [task-11-reward-claims.md](task-11-reward-claims.md) | `RewardClaimable` incentive claiming | Ready | none |
 | [task-12-balancer-lp.md](task-12-balancer-lp.md) | Balancer v3 wstETH/WETH LP | **Gated** | realised fee-APR check (in prompt) — may conclude "don't build" |
@@ -38,15 +38,37 @@ is kept aligned with the proposal docs.
 
 ## Suggested order
 
-`08 (M1) → 09 + 11 → 08 (M2) → 10 → 12`
-
-**08 first, and it is the only one that is not optional.** Aave v4 has been live on Ethereum mainnet
-since 2026-03-30 and every Aave integration in `src/` targets v3 — this is the item where doing
-nothing actively loses ground. Its Milestone 1 (a router adapter) ships on its own.
+`09 + 11 → 10 → 12` — with **08 paused** (was first; see below).
 
 09 and 11 are small and independent; 11 makes the venues 09 adds quotable at *net* APR rather than
-gross. 08's Milestone 2 (leverage) waits on its own step-0 findings. 10 is the largest new strategy.
-12 last, because its gate might say "don't build this" — as 04's correctly did.
+gross. 10 is the largest new strategy. 12 last, because its gate might say "don't build this" — as
+04's correctly did.
+
+### Why 08 is no longer first
+
+It was ranked first as maintenance — v4 is live, our Aave integration is v3, doing nothing loses
+ground. Step 0 (2026-08-13) undercut the premise. The full write-up is in
+[`../../aave-v4-integration-notes.md`](../../aave-v4-integration-notes.md); the load-bearing finding is
+that **a supply-only Aave venue earns structurally 0%, in v3 as much as in v4**, because wstETH is
+collateral-only on Aave and the strategy's wstETH asset nets against its stETH-share debt. The v4
+adapter's remaining value was a liquidity-migration hedge on a collateral slot whose only consumer
+(leverage) is itself blocked — v4 ships no flash loan, and the carry is currently negative. Owner's
+call: not worth building.
+
+### ⚠️ Read this before task 09
+
+The same test applies to every new lending venue: **check that wstETH is actually borrowable on the
+target market before writing the adapter.** If it is not, the venue pays zero and the adapter is
+decoration.
+
+- **Spark (SparkLend) is an Aave v3 fork** and may well inherit the same collateral-only wstETH
+  configuration. Verify `borrowingEnabled` on its wstETH reserve first — if it is off, drop Spark from
+  the pack rather than shipping a zero-yield adapter.
+- Euler v2 escrow vaults are explicitly collateral-only; 09 must target a *borrowable* wstETH vault,
+  not an escrow one.
+- Precedent for what a venue that actually earns looks like:
+  [`MorphoVenueAdapter`](../../../src/strategy/adapters/MorphoVenueAdapter.sol) supplies wstETH as a
+  market's **loan token**, so real borrowers pay for it.
 
 The original order (`02 → 01 → 05 → 06 → 04`) is complete except for 04, which task-12 supersedes.
 

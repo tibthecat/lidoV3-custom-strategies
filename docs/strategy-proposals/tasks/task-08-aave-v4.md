@@ -1,5 +1,29 @@
 # Task: migrate the Aave integration to Aave v4 (hub-and-spoke)
 
+> ## ⏸ PAUSED — 2026-08-13, after Step 0
+>
+> Step 0 was completed and is written up in
+> [`docs/aave-v4-integration-notes.md`](../../aave-v4-integration-notes.md). **Do not start M1 or M2.**
+> Three findings, in descending order of importance:
+>
+> 1. **A supply-only Aave venue earns nothing, and never did — this applies to the shipped v3
+>    integration too.** wstETH is a collateral-only asset on Aave in *both* versions (`borrowable ==
+>    false` on all three v4 wstETH reserves; `borrowingEnabled` bit 58 = `0` on v3 mainnet). The
+>    strategy's wstETH asset and its stETH-share debt both track staking yield and cancel, so the
+>    venue's supply APY is the entire return — and on Aave that is structurally zero.
+> 2. **Aave v4 has no flash loan at all**, so M2's build leg has nothing to port onto.
+> 3. **The carry is negative**: stETH 2.20% vs 2.556% WETH borrow on the v4 Lido spoke.
+>
+> The remaining argument for M1 was a liquidity-migration hedge, not yield. **Owner's call, 2026-08-13:
+> not worth it** — the same reasoning applies to the existing Aave v3 venue, so adding a second
+> zero-yield venue buys nothing.
+>
+> **What would un-pause this:** wstETH becoming borrowable on an Aave v4 spoke (turning the venue into
+> a real yield source), or v3 WETH borrow depth deteriorating enough that the shipped leverage
+> strategies need a v4 alternative. Both are measurable; neither holds today. Everything below is
+> preserved as-written for whoever picks it up — the ABI research in the notes file means Step 0 will
+> not need repeating, only re-verifying against a newer tag.
+
 Add Aave **v4** support to this repo. Aave v4 went live on Ethereum mainnet on **2026-03-30** with a
 hub-and-spoke architecture, and every Aave integration in `src/` targets **v3**. This is the one
 outstanding strategy task that is *maintenance* rather than upside: the v3 surface we integrate
