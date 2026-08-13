@@ -5,16 +5,25 @@ session opened in this repo. No preamble to strip.
 
 | File | Strategy | Status | Blocking gate |
 |---|---|---|---|
-| [task-01-morpho-leverage.md](task-01-morpho-leverage.md) | Morpho Blue leverage | Ready | none |
-| [task-02-lending-router.md](task-02-lending-router.md) | Multi-venue lending router | **Ready — start here** | none |
-| [task-03-pendle-fixed-rate.md](task-03-pendle-fixed-rate.md) | Pendle PT fixed-rate | **Blocked** | market-depth check failed 2026-08-11 (see task file) |
-| [task-04-curve-lp.md](task-04-curve-lp.md) | Curve wstETH/ETH LP | **Gated** | fee-vs-emissions data check (in prompt) |
-| [task-05-symbiotic.md](task-05-symbiotic.md) | Symbiotic collateral (V1) | Ready | none |
-| [task-06-composite.md](task-06-composite.md) | Composite meta-strategy | Ready | needs ≥2 children built first |
+| [task-01-morpho-leverage.md](task-01-morpho-leverage.md) | Morpho Blue leverage | **Done** | — |
+| [task-02-lending-router.md](task-02-lending-router.md) | Multi-venue lending router | **Done** | — |
+| [task-03-pendle-fixed-rate.md](task-03-pendle-fixed-rate.md) | Pendle PT fixed-rate | **Blocked** | market-depth check failed 2026-08-11; category-wide, see `../07-next-wave.md` §C1 |
+| [task-04-curve-lp.md](task-04-curve-lp.md) | Curve wstETH/ETH LP | **Superseded** | replaced by task-12 (no wstETH/ETH Curve pool exists) |
+| [task-05-symbiotic.md](task-05-symbiotic.md) | Symbiotic collateral (V1) | **Done** | — |
+| [task-06-composite.md](task-06-composite.md) | Composite meta-strategy | **Done** | — |
+| [task-08-aave-v4.md](task-08-aave-v4.md) | Aave v4 adapter + e-mode leverage | **Ready — start here** | none (task opens with a source-verification step) |
+| [task-09-router-venue-pack.md](task-09-router-venue-pack.md) | Euler v2 / Spark / Fluid Lending adapters | Ready | none |
+| [task-10-fluid-smart-collateral.md](task-10-fluid-smart-collateral.md) | Fluid wstETH/ETH smart collateral | Ready | NFT gate checked 2026-08-13, clears |
+| [task-11-reward-claims.md](task-11-reward-claims.md) | `RewardClaimable` incentive claiming | Ready | none |
+| [task-12-balancer-lp.md](task-12-balancer-lp.md) | Balancer v3 wstETH/WETH LP | **Gated** | realised fee-APR check (in prompt) — may conclude "don't build" |
 
-Background research for each lives in `../0X-*.md`. The briefs are self-contained, so reading the
-research first is optional — but it carries the *why*, including risks the brief only states as
-constraints.
+Background research for each lives in `../0X-*.md`. Tasks 01–06 come from `../00-overview.md`; tasks
+08–12 come from the second research pass in [`../07-next-wave.md`](../07-next-wave.md) (2026-08-13).
+The briefs are self-contained, so reading the research first is optional — but it carries the *why*,
+including risks the brief only states as constraints.
+
+There is no task-07: `07-next-wave.md` is the research pass those tasks derive from, and the numbering
+is kept aligned with the proposal docs.
 
 ## How these were written
 
@@ -29,15 +38,25 @@ constraints.
 
 ## Suggested order
 
-`02 → 01 → 05 → 06 → 04`
+`08 (M1) → 09 + 11 → 08 (M2) → 10 → 12`
 
-02 first: lowest risk, and it builds the venue-adapter pattern that 06 reuses. 04 last because it's
-gated on data that might say "don't build this." **03 is currently blocked** (its own market-depth
-check, run 2026-08-11, failed — see its task file) and is dropped from the active order until
-that's rechecked and passes.
+**08 first, and it is the only one that is not optional.** Aave v4 has been live on Ethereum mainnet
+since 2026-03-30 and every Aave integration in `src/` targets v3 — this is the item where doing
+nothing actively loses ground. Its Milestone 1 (a router adapter) ships on its own.
 
-## Shared prerequisite (not yet a task file)
+09 and 11 are small and independent; 11 makes the venues 09 adds quotable at *net* APR rather than
+gross. 08's Milestone 2 (leverage) waits on its own step-0 findings. 10 is the largest new strategy.
+12 last, because its gate might say "don't build this" — as 04's correctly did.
 
-Tasks 03, 05 and 06 each independently want **per-strategy minting caps** — a `StvStETHPool` change,
-not a strategy change. None of them are blocked on it (each notes the workaround), but if you want it,
-scope it once as its own task rather than three times.
+The original order (`02 → 01 → 05 → 06 → 04`) is complete except for 04, which task-12 supersedes.
+
+## Shared prerequisites (not yet task files)
+
+- **Per-strategy minting caps** — a `StvStETHPool` change, not a strategy change, independently wanted
+  by tasks 03, 05 and 06. Note the pool-*wide* variant was built once and deliberately reverted; keep
+  these distinct. task-12 works around it with a strategy-local `maxTotalWsteth`.
+- **A rate-aware entry gate for the leverage family.** `AaveLeverageStrategy` and
+  `MorphoLeverageStrategy` currently gate only on a health-factor floor, so they will happily build
+  leverage into a negative carry. As of Aug 2026 the unlevered spread is only ~+1.1pp, and **EIP-8363**
+  (draft 2026-08-04) would drive staking yield to zero at a 50% staking ratio. Scope it once, across
+  both strategies — `task-08-aave-v4.md` explicitly excludes it so it doesn't get built in halves.
