@@ -9,6 +9,7 @@ import {AllowList} from "src/AllowList.sol";
 import {StvStETHPool} from "src/StvStETHPool.sol";
 import {WithdrawalQueue} from "src/WithdrawalQueue.sol";
 
+import {ICompositeChild} from "src/interfaces/ICompositeChild.sol";
 import {IStrategy} from "src/interfaces/IStrategy.sol";
 import {IStrategyCallForwarder} from "src/interfaces/IStrategyCallForwarder.sol";
 import {ISwapAdapter} from "src/interfaces/ISwapAdapter.sol";
@@ -89,6 +90,7 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
  */
 contract MorphoLeverageStrategy is
     IStrategy,
+    ICompositeChild,
     IMorphoSupplyCollateralCallback,
     IMorphoRepayCallback,
     AllowList,
@@ -704,6 +706,35 @@ contract MorphoLeverageStrategy is
     function wstethOf(address _user) external view returns (uint256) {
         Position memory p = MORPHO.position(MARKET_ID, address(getStrategyCallForwarderAddress(_user)));
         return uint256(p.collateral);
+    }
+
+    // ================================================================================
+    // ICompositeChild
+    // ================================================================================
+
+    /// @inheritdoc ICompositeChild
+    /// @dev Sync ONLY covers the unleveraged supply()/requestExitByWsteth() paths — both settle
+    ///      synchronously (see their NatSpec). A composite must never route supplyLeveraged()/unwind()
+    ///      through this strategy: those are multi-step, caller-sized operations that don't fit
+    ///      IStrategy's supply/exit shape at all, leveraged or not.
+    function exitModel() external pure returns (ExitModel) {
+        return ExitModel.Sync;
+    }
+
+    /// @inheritdoc ICompositeChild
+    /// @dev Same live collateral balance as {wstethOf} — Morpho collateral does not rebase, so this is
+    ///      exactly what an unleveraged position redeems for.
+    function previewRedeemWsteth(address user) external view returns (uint256) {
+        Position memory p = MORPHO.position(MARKET_ID, address(getStrategyCallForwarderAddress(user)));
+        return uint256(p.collateral);
+    }
+
+    /// @inheritdoc ICompositeChild
+    /// @dev The Morpho withdrawal already settled in requestExitByWsteth, so any live (non-finalized)
+    ///      request is claimable immediately.
+    function isClaimable(bytes32 requestId) external view returns (bool) {
+        ExitRequest storage request = _getStorage().exitRequests[requestId];
+        return request.user != address(0) && !request.finalized;
     }
 
     function stvOf(address _user) external view returns (uint256 stv) {

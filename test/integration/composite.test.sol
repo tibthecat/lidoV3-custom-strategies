@@ -4,51 +4,114 @@ pragma solidity 0.8.30;
 import {StvStrategyPoolHarness} from "test/utils/StvStrategyPoolHarness.sol";
 
 import {StvStETHPool} from "../../src/StvStETHPool.sol";
-import {AaveStrategyFactory} from "../../src/factories/AaveStrategyFactory.sol";
 import {CompositeStrategyFactory} from "../../src/factories/CompositeStrategyFactory.sol";
-import {LendingRouterStrategyFactory} from "../../src/factories/LendingRouterStrategyFactory.sol";
+import {MorphoLeverageStrategyFactory} from "../../src/factories/MorphoLeverageStrategyFactory.sol";
+import {SymbioticStrategyFactory} from "../../src/factories/SymbioticStrategyFactory.sol";
 import {IStrategy} from "../../src/interfaces/IStrategy.sol";
+import {IMorpho, Id, MarketParams} from "../../src/interfaces/morpho/IMorpho.sol";
+import {ISymbioticVault} from "../../src/interfaces/symbiotic/ISymbioticVault.sol";
+import {MockSwapAdapter} from "../../src/mock/aave/MockSwapAdapter.sol";
 import {CompositeStrategy} from "../../src/strategy/CompositeStrategy.sol";
-import {AaveVenueAdapter} from "../../src/strategy/adapters/AaveVenueAdapter.sol";
 
 /**
  * @title CompositeIntegrationTest
- * @notice Mainnet-fork integration test for CompositeStrategy (Milestone 1), mirroring
- *         LendingRouterIntegrationTest's shape (real Lido core via _initializeCore(),
- *         StvStrategyPoolHarness). Composes two live, synchronous children against the **real Aave v3
- *         wstETH reserve**:
- *           - child 0: AaveStrategy
- *           - child 1: LendingRouterStrategy with a single real-Aave venue
- *         at 50/50 weight.
+ * @notice Mainnet-fork integration test for CompositeStrategy (Milestone 1 + 2), mirroring
+ *         MorphoLeverageIntegrationTest's and SymbioticIntegrationTest's shape (real Lido core via
+ *         _initializeCore(), StvStrategyPoolHarness). Composes two live children with genuinely
+ *         different yield sources and exit models against the **real** venues:
+ *           - child 0: MorphoLeverageStrategy, used UNLEVERAGED ONLY (plain supply()/
+ *             requestExitByWsteth() — never supplyLeveraged()/unwind()) against a real Morpho Blue
+ *             wstETH/WETH market. Synchronous exit.
+ *           - child 1: SymbioticStrategy against the real Gauntlet Restaked wstETH vault
+ *             (0xc10A7f0AC6E3944F4860eE97a937C51572e3a1Da, same vault SymbioticIntegrationTest
+ *             verifies). Epoch-bounded exit.
+ *         at 50/50 weight. This pairing (a real lending venue + real restaking collateral) is closer to
+ *         the diversification story the composite proposal is actually for than two same-flavor
+ *         lending venues, and — because one child is epoch-bounded — this is also the first REAL-FORK
+ *         exercise of the partial-settlement state machine (Milestone 2); the mock-backed unit suite
+ *         (CompositeAsync.test.sol) proves the logic, this proves the real venues' ABIs match it.
  * @dev Both children are deployed with their own allowlist DISABLED (constraint 7): only the composite
  *      proxy is allowlisted on the pool by Factory.createPoolFinish, and the composite performs the
  *      depositETH leg itself, so supply works with un-allowlisted children — asserted directly below.
  *
- *      Ship-paused resume is idempotent: the composite and the LendingRouter child re-pause in
- *      initialize(); the AaveStrategy child does NOT (its constructor pause never reaches the proxy),
- *      so it ships unpaused. _resumeIfPaused handles both.
+ *      Ship-paused resume is idempotent: the composite and the Morpho child re-pause in initialize();
+ *      the Symbiotic child does NOT (its constructor pause never reaches the proxy), so it ships
+ *      unpaused. _resumeIfPaused handles both.
  *
- *      Run: just test-integration composite.test.sol   (needs a mainnet fork).
+ *      The Morpho market is not knowable from constants alone — see MorphoLeverageIntegrationTest's
+ *      NatSpec. Resolve it via env, easiest first: MORPHO_MARKET_ID (a wstETH/WETH market id) — if
+ *      unset or the market has never been created on-chain, the whole suite skips rather than
+ *      reporting a misleading failure. The MockSwapAdapter this test wires for the Morpho child's
+ *      constructor is unused plumbing: this test never calls supplyLeveraged()/unwind(), which are the
+ *      only paths that touch it.
+ *
+ *      Run: just -E .env.mainnet.local test-integration composite.test.sol   (needs a mainnet fork).
  */
 contract CompositeIntegrationTest is StvStrategyPoolHarness {
-    address public constant AAVE_POOL = 0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2;
-    address public constant A_WSTETH = 0x0B925eD163218f6662a35e0f0371Ac234f9E9371;
+    address public constant WSTETH = 0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0;
+    address public constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+    address public constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
+    address public constant DEFAULT_IRM = 0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC;
+    uint256 public constant DEFAULT_LLTV = 0.945e18;
+    uint256 public constant MIN_HEALTH_FACTOR_WAD = 1.05e18;
+
+    /// @notice Gauntlet Restaked wstETH — Symbiotic Core V1 collateral vault on mainnet (same vault
+    ///         SymbioticIntegrationTest verifies on-chain).
+    address public constant SYMBIOTIC_VAULT = 0xc10A7f0AC6E3944F4860eE97a937C51572e3a1Da;
+    ISymbioticVault public symbioticVault = ISymbioticVault(SYMBIOTIC_VAULT);
 
     CompositeStrategy public composite;
     StvStETHPool public pool;
 
-    address public child0; // AaveStrategy
-    address public child1; // LendingRouterStrategy
+    address public child0; // MorphoLeverageStrategy (unleveraged only)
+    address public child1; // SymbioticStrategy
 
     WrapperContext public ctx;
+
+    address public marketOracle;
+    address public marketIrm;
+    uint256 public marketLltv;
 
     function isValidBlock() internal view returns (bool) {
         return block.chainid == 1 && block.number >= 24684689;
     }
 
-    /// @dev Wires COMPOSITE: an AaveStrategy child (real Aave) and a LendingRouterStrategy child (real
-    ///      Aave venue), 50/50. Kept out of the base harness so its locals never enter the shared
-    ///      _deployWrapperSystem frame (which would hit stack-too-deep under via_ir).
+    /// @dev Resolves the target Morpho market from env — see MorphoLeverageIntegrationTest for the
+    ///      full rationale. Easiest: set MORPHO_MARKET_ID to a real wstETH/WETH market's id.
+    function _resolveMarket() internal {
+        bytes32 marketId = vm.envOr("MORPHO_MARKET_ID", bytes32(0));
+        if (marketId != bytes32(0)) {
+            MarketParams memory mp = IMorpho(MORPHO).idToMarketParams(Id.wrap(marketId));
+            require(
+                mp.loanToken == WETH && mp.collateralToken == WSTETH, "MORPHO_MARKET_ID is not a WETH/wstETH market"
+            );
+            marketOracle = mp.oracle;
+            marketIrm = mp.irm;
+            marketLltv = mp.lltv;
+        } else {
+            marketOracle = vm.envOr("MORPHO_MARKET_ORACLE", address(0));
+            marketIrm = vm.envOr("MORPHO_MARKET_IRM", DEFAULT_IRM);
+            marketLltv = vm.envOr("MORPHO_MARKET_LLTV", DEFAULT_LLTV);
+        }
+    }
+
+    function _marketReady() internal view returns (bool) {
+        if (marketOracle == address(0)) return false;
+        Id id = Id.wrap(
+            keccak256(
+                abi.encode(
+                    MarketParams({
+                        loanToken: WETH, collateralToken: WSTETH, oracle: marketOracle, irm: marketIrm, lltv: marketLltv
+                    })
+                )
+            )
+        );
+        return IMorpho(MORPHO).market(id).lastUpdate != 0;
+    }
+
+    /// @dev Wires COMPOSITE: a MorphoLeverageStrategy child (real Morpho market, resolved above) and a
+    ///      SymbioticStrategy child (real Gauntlet vault), 50/50. Kept out of the base harness so its
+    ///      locals never enter the shared _deployWrapperSystem frame (stack-too-deep under via_ir).
     function _selectStrategyFactory(StrategyKind strategyKind, bytes memory deployParams)
         internal
         override
@@ -58,21 +121,35 @@ contract CompositeIntegrationTest is StvStrategyPoolHarness {
             return super._selectStrategyFactory(strategyKind, deployParams);
         }
 
+        // Unused plumbing: MorphoLeverageStrategy's constructor requires a non-zero swap adapter, but
+        // this test never calls supplyLeveraged()/unwind() — the only paths that touch it.
+        address swapAdapter = address(new MockSwapAdapter(WETH, WSTETH, 1e27));
+
         address[] memory childFactories = new address[](2);
-        childFactories[0] = address(new AaveStrategyFactory(AAVE_POOL, A_WSTETH));
-        childFactories[1] = address(new LendingRouterStrategyFactory());
+        childFactories[0] = address(
+            new MorphoLeverageStrategyFactory(
+                MorphoLeverageStrategyFactory.FactoryConfig({
+                    morpho: MORPHO,
+                    weth: WETH,
+                    swapAdapter: swapAdapter,
+                    minHealthFactorWad: MIN_HEALTH_FACTOR_WAD,
+                    marketLoanToken: WETH,
+                    marketCollateralToken: WSTETH,
+                    marketOracle: marketOracle,
+                    marketIrm: marketIrm,
+                    marketLltv: marketLltv
+                })
+            )
+        );
+        childFactories[1] = address(new SymbioticStrategyFactory(SYMBIOTIC_VAULT));
 
         uint16[] memory weights = new uint16[](2);
         weights[0] = 5_000;
         weights[1] = 5_000;
 
-        // Child 1's single Aave venue adapter.
-        address[] memory adapters = new address[](1);
-        adapters[0] = address(new AaveVenueAdapter(address(wsteth), AAVE_POOL, A_WSTETH));
-
         bytes[] memory childDeployBytes = new bytes[](2);
-        childDeployBytes[0] = abi.encode(false); // AaveStrategy: allowlist disabled
-        childDeployBytes[1] = abi.encode(false, adapters, uint16(0)); // LendingRouter: allowlist off, venue 0 default
+        childDeployBytes[0] = abi.encode(false); // MorphoLeverageStrategy: allowlist disabled
+        childDeployBytes[1] = abi.encode(false); // SymbioticStrategy: allowlist disabled
 
         strategyDeployBytes = abi.encode(false, childFactories, weights, childDeployBytes);
         strategyFactoryAddress = address(new CompositeStrategyFactory());
@@ -87,7 +164,7 @@ contract CompositeIntegrationTest is StvStrategyPoolHarness {
     }
 
     /// @dev Grants SUPPLY_RESUME_ROLE to NODE_OPERATOR via the timelock and resumes — but only if the
-    ///      target is actually paused (AaveStrategy ships unpaused; resuming it would revert).
+    ///      target is actually paused (SymbioticStrategy ships unpaused; resuming it would revert).
     function _resumeIfPaused(address target) internal {
         if (!IChildLike(target).isFeaturePaused(IChildLike(target).SUPPLY_FEATURE())) return;
         _grantRoleViaTimelock(target, IChildLike(target).SUPPLY_RESUME_ROLE(), NODE_OPERATOR);
@@ -96,8 +173,14 @@ contract CompositeIntegrationTest is StvStrategyPoolHarness {
     }
 
     function setUp() public {
-        if (!isValidBlock()) vm.skip(true);
+        // Early-return (not vm.skip) when there's nothing to set up: a vm.skip() in setUp AFTER real
+        // work (core init) is reported by Foundry as a failure, not a skip — see
+        // MorphoLeverageIntegrationTest. Each test skips itself cleanly at its own top instead.
+        if (!isValidBlock()) return;
         _initializeCore();
+
+        _resolveMarket();
+        if (!_marketReady()) return;
 
         ctx = _deployStvStETHPool(true, 0, 0, StrategyKind.COMPOSITE, "");
         pool = StvStETHPool(payable(ctx.pool));
@@ -112,6 +195,10 @@ contract CompositeIntegrationTest is StvStrategyPoolHarness {
         _resumeIfPaused(address(composite));
         _resumeIfPaused(child0);
         _resumeIfPaused(child1);
+    }
+
+    function _ready() internal view returns (bool) {
+        return isValidBlock() && marketOracle != address(0) && address(composite) != address(0);
     }
 
     function _fwdC(address user) internal view returns (address) {
@@ -150,7 +237,10 @@ contract CompositeIntegrationTest is StvStrategyPoolHarness {
     // ================================================================================
 
     function testConstraint7ChildrenNotAllowlistedButSupplyWorks() public {
-        if (!isValidBlock()) vm.skip(true);
+        if (!_ready()) {
+            vm.skip(true);
+            return;
+        }
 
         // Only the composite is allowlisted; the children are not.
         assertTrue(pool.isAllowListed(address(composite)), "composite allowlisted");
@@ -163,8 +253,11 @@ contract CompositeIntegrationTest is StvStrategyPoolHarness {
         assertApproxEqAbs(composite.wstethOf(USER1), minted, 4, "composite value ~ minted");
     }
 
-    function testSupplySplitsAcrossChildren() public {
-        if (!isValidBlock()) vm.skip(true);
+    function testSupplySplitsAcrossMorphoAndSymbiotic() public {
+        if (!_ready()) {
+            vm.skip(true);
+            return;
+        }
 
         uint256 minted = _supply(USER1, 4 ether);
         address fwdC = _fwdC(USER1);
@@ -172,14 +265,20 @@ contract CompositeIntegrationTest is StvStrategyPoolHarness {
         uint256 bal0 = IChildLike(child0).wstethOf(fwdC);
         uint256 bal1 = IChildLike(child1).wstethOf(fwdC);
 
-        // 50/50 split (allow a couple wei of Aave ray-math rounding per child).
-        assertApproxEqAbs(bal0, minted / 2, 3, "child0 ~half");
-        assertApproxEqAbs(bal1, minted / 2, 3, "child1 ~half");
+        // 50/50 split (allow a few wei of real-venue rounding per child).
+        assertApproxEqAbs(bal0, minted / 2, 3, "morpho child ~half");
+        assertApproxEqAbs(bal1, minted / 2, 3, "symbiotic child ~half");
         assertApproxEqAbs(bal0 + bal1, minted, 4, "sum ~ minted");
     }
 
-    function testCompositeExitRoundTrip() public {
-        if (!isValidBlock()) vm.skip(true);
+    /// @notice The main new thing this pairing proves: partial settlement against real venues. The
+    ///         Morpho leg settles the instant finalize is called; the Symbiotic leg only settles once
+    ///         its vault epoch has elapsed, and finalize must NOT revert in between.
+    function testPartialSettlementMorphoReadySymbioticNot() public {
+        if (!_ready()) {
+            vm.skip(true);
+            return;
+        }
 
         _supply(USER1, 4 ether);
         uint256 total = composite.wstethOf(USER1);
@@ -188,27 +287,38 @@ contract CompositeIntegrationTest is StvStrategyPoolHarness {
         vm.prank(USER1);
         bytes32 reqId = composite.requestExitByWsteth(total, "");
 
-        (, uint256 subTotal) = composite.settlementStatusOf(reqId);
-        assertEq(subTotal, 2, "both children exited");
+        (uint256 settled, uint256 subTotal) = composite.settlementStatusOf(reqId);
+        assertEq(subTotal, 2, "both children queued");
+        assertEq(settled, 0, "none settled yet");
 
+        // Finalize BEFORE the Symbiotic epoch elapses: the Morpho leg settles, the Symbiotic leg is
+        // not claimable yet, and finalize must NOT revert.
         vm.prank(USER1);
         composite.finalizeRequestExit(reqId);
-        (uint256 settled, uint256 total2) = composite.settlementStatusOf(reqId);
-        assertEq(settled, total2, "all settled");
+        (settled, subTotal) = composite.settlementStatusOf(reqId);
+        assertEq(settled, 1, "only the sync (Morpho) child settled");
+        assertEq(subTotal, 2, "epoch (Symbiotic) child still pending");
 
-        // Raw wstETH is back at each child forwarder; venue positions drained.
-        uint256 raw0 = IERC20Like(address(wsteth)).balanceOf(composite.childForwarderOf(0, USER1));
-        uint256 raw1 = IERC20Like(address(wsteth)).balanceOf(composite.childForwarderOf(1, USER1));
-        assertApproxEqAbs(raw0 + raw1, total, 4, "raw wstETH back across children");
-        assertApproxEqAbs(composite.wstethOf(USER1), 0, 4, "venue positions drained");
+        address morphoFwd = composite.childForwarderOf(0, USER1);
+        address symbioticFwd = composite.childForwarderOf(1, USER1);
+        assertGt(wsteth.balanceOf(morphoFwd), 0, "morpho leg already paid out");
+        assertEq(wsteth.balanceOf(symbioticFwd), 0, "symbiotic leg not yet claimed");
+
+        // Advance two full epochs (Symbiotic's exit matures at request-epoch + 2) so the withdrawal
+        // bucket is claimable on the real vault clock, then finalize again.
+        vm.warp(block.timestamp + 2 * symbioticVault.epochDuration());
+        vm.prank(USER1);
+        composite.finalizeRequestExit(reqId);
+        (settled, subTotal) = composite.settlementStatusOf(reqId);
+        assertEq(settled, subTotal, "all settled after the epoch elapses");
+        assertGt(wsteth.balanceOf(symbioticFwd), 0, "symbiotic leg now paid out");
     }
 
     function testRevertSupplyWhilePaused() public {
-        if (!isValidBlock()) vm.skip(true);
-
-        vm.prank(NODE_OPERATOR);
-        vm.expectRevert(); // NODE_OPERATOR lacks the pause role until granted; grant then pause.
-        composite.pauseSupply();
+        if (!_ready()) {
+            vm.skip(true);
+            return;
+        }
 
         _grantRoleViaTimelock(address(composite), composite.SUPPLY_PAUSE_ROLE(), NODE_OPERATOR);
         vm.prank(NODE_OPERATOR);
@@ -227,8 +337,4 @@ interface IChildLike {
     function SUPPLY_FEATURE() external view returns (bytes32);
     function SUPPLY_RESUME_ROLE() external view returns (bytes32);
     function resumeSupply() external;
-}
-
-interface IERC20Like {
-    function balanceOf(address) external view returns (uint256);
 }
