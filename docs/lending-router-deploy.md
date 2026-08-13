@@ -103,12 +103,76 @@ to the timelock's execution delay:
 Exits, `burnWsteth`, `requestWithdrawalFromPool` and `rebalance` are **not** gated by
 `SUPPLY_FEATURE`, so even while supply is paused users can always exit and migrate positions.
 
+## 6. 🚨 Reward claims ship with an EMPTY allowlist
+
+`LendingRouterStrategy` inherits [`RewardClaimable`](../src/strategy/RewardClaimable.sol), which lets
+**anyone** trigger a claim of external incentives (Merkl campaigns, curator/venue reward programmes)
+that accrue to a user's `StrategyCallForwarder`, and sweeps the proceeds **to that user** — never to
+the caller. The caller pays gas; the user gets the tokens.
+
+**Nothing is claimable at deploy time.** Both allowlists start empty, and `REWARD_MANAGER_ROLE` is
+granted by nothing in `src/` — same posture as `VENUE_MANAGER_ROLE`. That is the intended default:
+every claim target is a deliberate, individually reviewed timelock decision.
+
+Two independent controls gate every claim, and both are always on:
+
+1. **A `(target, selector)` allowlist** — not a target allowlist. A distributor exposes more than its
+   claim function, so permitting the address wholesale would permit every method on it.
+2. **A post-condition** — `wstethOf(user)` must not fall, no protected token's balance at the
+   forwarder may fall, and the forwarder's ETH balance may not fall. This is what catches a target
+   that was allowlisted by mistake, e.g. a venue's underlying pool whose `withdraw` acts on
+   `msg.sender`'s position.
+
+Addresses that can **never** be allowlisted (rejected by `allowClaimTarget` /
+`setRewardTokenAllowed`, and re-checked at claim time): the pool — which *is* the stv token — wstETH,
+stETH, the `WithdrawalQueue`, the strategy itself, and every registered venue adapter plus its
+position token. Registering a venue whose adapter or position token is already allowlisted reverts
+with `AddressIsClaimAllowlisted`, so the two lists cannot cross in either order.
+
+### Turning a campaign on
+
+Three timelock actions, schedulable together (subject to the execution delay):
+
+1. `timelock.schedule(strategy, 0, grantRole(REWARD_MANAGER_ROLE, rewardManager), 0, 0, delay)` then
+   `timelock.execute(...)` — `rewardManager` is usually the timelock itself.
+2. From `rewardManager`: `strategy.allowClaimTarget(distributor, selector, true)` — **one call per
+   selector**. For a Merkl distributor that is `claim(address[],address[],uint256[],bytes32[][])`.
+3. From `rewardManager`: `strategy.setRewardTokenAllowed(rewardToken, true)` for each token a
+   campaign pays.
+
+Turn one off with the same calls passing `false`. Removal performs no checks, so an entry is always
+reversible.
+
+### Claiming
+
+```
+strategy.claimRewards(user, calls, tokensToSweep);
+strategy.claimRewardsBatch(users, calls, tokensToSweep);   // all-or-nothing
+```
+
+`calls` are built off-chain and carry the Merkle proof in their calldata — there is no on-chain proof
+verification, by design. The batch form is deliberately all-or-nothing: one user's failure reverts
+the whole batch rather than being silently skipped.
+
+Two operational notes:
+
+- The claim is issued **by the forwarder**, which is the address in the Merkle tree. Merkl's
+  `Distributor._claim` authorises on `msg.sender == user`, so no operator registration or signature
+  is needed. Do not allowlist `claimWithRecipient` with non-empty `datas` — that path invokes an
+  `onClaim` callback the forwarder does not implement.
+- **ERC-20 only.** `StrategyCallForwarder` implements no `onERC721Received`/`onERC1155Received`, so a
+  campaign paying an NFT or a 1155 cannot pay a forwarder in the first place. There is nothing to
+  claim and nothing to configure.
+
 ## Operating the router
 
 - **Add a venue later:** deploy a new adapter (wstETH-in/wstETH-out; `asset()` must equal WSTETH),
   then `timelock` → `addVenue(id, adapter)`. New id, unused so far.
 - **Retire a venue:** `setVenueEnabled(id, false)` blocks *new* supply into it but never blocks exits
   or rebalances *out* of it. Then the keeper can migrate stragglers out with `rebalanceBatch`.
+- **Adding a venue interacts with reward claims.** A new adapter and its position token become
+  protected addresses, so `addVenue` reverts if either is currently reward-claim allowlisted — clear
+  the allowlist entry first (see step 6).
 - **Rebalance gas is operator-subsidised.** The keeper runs as an ordinary funded EOA/relayer; there
   is no on-chain fee. Bound a compromised keeper's ability to burn that budget with
   `setMinRebalanceInterval(seconds)` — it applies only to keeper-initiated rebalances of a given user;

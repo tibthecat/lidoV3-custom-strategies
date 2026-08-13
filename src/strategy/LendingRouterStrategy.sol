@@ -9,6 +9,7 @@ import {IStrategy} from "src/interfaces/IStrategy.sol";
 import {IStrategyCallForwarder} from "src/interfaces/IStrategyCallForwarder.sol";
 import {IWstETH} from "src/interfaces/core/IWstETH.sol";
 import {Call, ILendingVenueAdapter} from "src/interfaces/lending/ILendingVenueAdapter.sol";
+import {RewardClaimable} from "src/strategy/RewardClaimable.sol";
 import {StrategyCallForwarderRegistry} from "src/strategy/StrategyCallForwarderRegistry.sol";
 import {FeaturePausable} from "src/utils/FeaturePausable.sol";
 
@@ -35,6 +36,10 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
  *      `requestWithdrawalFromPool`, `finalizeRequestExit` and the pool-bookkeeping views are
  *      near-verbatim from AaveStrategy — they are venue-independent.
  *
+ *      It also inherits RewardClaimable, so external incentives accruing to a user's forwarder
+ *      (Merkl and friends) can be claimed and swept to that user. Both of its allowlists ship EMPTY
+ *      and REWARD_MANAGER_ROLE is granted by nothing here — see that contract and the deploy doc.
+ *
  *      Proxy notes (this contract is deployed behind OssifiableProxy and initialized by Factory):
  *        - all strategy storage is ERC-7201 namespaced (AaveStrategy uses plain slots; behind a
  *          proxy that is an upgrade hazard, so it is deliberately not copied);
@@ -47,6 +52,7 @@ import {FeaturePausable} from "src/utils/FeaturePausable.sol";
 contract LendingRouterStrategy is
     IStrategy,
     ICompositeChild,
+    RewardClaimable,
     AllowList,
     FeaturePausable,
     StrategyCallForwarderRegistry
@@ -78,6 +84,13 @@ contract LendingRouterStrategy is
 
     address public immutable POOL;
     IWstETH public immutable WSTETH;
+
+    /// @dev Cached from the pool purely to make RewardClaimable's protected-address set cheap and
+    /// call-free. The pool contract IS the stv token, so POOL covers stv as well. WITHDRAWAL_QUEUE
+    /// matters because a finalized request's owner can claim its ETH to an arbitrary recipient
+    /// (`WithdrawalQueue.claimWithdrawal`), which no token-balance post-condition would catch.
+    address public immutable STETH;
+    address public immutable WITHDRAWAL_QUEUE;
 
     /// @dev Initial venue adapters, baked into the implementation at construction and copied into
     /// proxy storage by `initialize` (see proxy note). Venue ids are the array index 0..COUNT-1.
@@ -114,6 +127,11 @@ contract LendingRouterStrategy is
         uint256 minRebalanceInterval;
         mapping(address user => uint256 timestamp) lastKeeperRebalanceAt;
         uint256 rebalanceToleranceBps;
+        /// @dev Every registered venue adapter AND its position token, flattened into a set so
+        /// RewardClaimable's protected-address check is O(1) instead of a 256-slot venue scan.
+        /// Appended to the struct (never inserted) — the namespace is ERC-7201, so extending it is
+        /// layout-safe. See _isProtectedAddress.
+        mapping(address account => bool protected) venueProtected;
     }
 
     // keccak256(abi.encode(uint256(keccak256("pool.storage.LendingRouterStrategy")) - 1)) & ~bytes32(uint256(0xff))
@@ -146,6 +164,7 @@ contract LendingRouterStrategy is
     error ToleranceTooHigh(uint256 bps);
     error TooManyInitialVenues(uint256 count);
     error SameVenue(uint16 venueId);
+    error AddressIsClaimAllowlisted(address account);
 
     // ================================================================================
     // EVENTS
@@ -185,6 +204,8 @@ contract LendingRouterStrategy is
 
         POOL = pool_;
         WSTETH = IWstETH(address(StvStETHPool(payable(pool_)).WSTETH()));
+        STETH = address(StvStETHPool(payable(pool_)).STETH());
+        WITHDRAWAL_QUEUE = address(StvStETHPool(payable(pool_)).WITHDRAWAL_QUEUE());
 
         INITIAL_VENUE_COUNT = initialAdapters_.length;
         IV0 = _at(initialAdapters_, 0);
@@ -312,10 +333,26 @@ contract LendingRouterStrategy is
         if (id > MAX_VENUE_ID) revert VenueIdTooLarge(id);
         address venueAsset = ILendingVenueAdapter(adapter).asset();
         if (venueAsset != address(WSTETH)) revert AdapterAssetMismatch(adapter, venueAsset);
+
+        // The adapter and its position token become protected addresses, so neither may already be
+        // reward-claim allowlisted. Claiming re-checks protection at call time anyway, so this is
+        // belt-and-braces — but it fails loudly here rather than leaving a silently dead entry.
+        _protectVenueAddress($, adapter);
+        address positionToken = ILendingVenueAdapter(adapter).positionToken();
+        // Zero for venues whose position is internal accounting rather than an ERC20 (Morpho Blue).
+        if (positionToken != address(0)) _protectVenueAddress($, positionToken);
+
         $.adapters[id] = adapter;
         $.venueEnabled[id] = true;
         emit VenueAdded(id, adapter);
         emit VenueEnabledSet(id, true);
+    }
+
+    function _protectVenueAddress(LendingRouterStorage storage $, address account) private {
+        if (isClaimTargetAllowedForAny(account) || isRewardTokenAllowed(account)) {
+            revert AddressIsClaimAllowlisted(account);
+        }
+        $.venueProtected[account] = true;
     }
 
     // ================================================================================
@@ -529,7 +566,9 @@ contract LendingRouterStrategy is
     // ================================================================================
 
     /// @notice Total live wstETH the user holds summed across their active venues.
-    function wstethOf(address user) external view returns (uint256) {
+    /// @dev `public` rather than `external` only so it can satisfy RewardClaimable's virtual
+    ///      declaration (widening external->public on override leaves the ABI and selector intact).
+    function wstethOf(address user) public view override(IStrategy, RewardClaimable) returns (uint256) {
         return _wstethOf(_getStorage(), user, address(getStrategyCallForwarderAddress(user)));
     }
 
@@ -598,6 +637,43 @@ contract LendingRouterStrategy is
     function remainingMintingCapacitySharesOf(address user, uint256 ethToFund) external view returns (uint256) {
         return StvStETHPool(payable(POOL))
             .remainingMintingCapacitySharesOf(address(getStrategyCallForwarderAddress(user)), ethToFund);
+    }
+
+    // ================================================================================
+    // RewardClaimable HOOKS
+    // ================================================================================
+
+    /// @inheritdoc RewardClaimable
+    /// @dev Reads the registry's lazy-deploy mapping rather than the CREATE2 prediction, so a claim
+    ///      for a user who never supplied reverts instead of materialising an empty forwarder.
+    function _existingCallForwarder(address user) internal view override returns (address) {
+        return address(_getCallForwarderRegistryStorage().userCallForwarder[_generateSalt(user)]);
+    }
+
+    /// @inheritdoc RewardClaimable
+    /// @dev Enumerated: the pool (which IS the stv token), wstETH, stETH, the withdrawal queue,
+    ///      this strategy, and every registered venue adapter plus its position token (maintained
+    ///      as a set by _registerVenue).
+    ///
+    ///      NOT enumerated, and deliberately so: the Dashboard, the StakingVault, and the pool's
+    ///      Distributor. A forwarder holds no roles on any of them, so a call it makes there cannot
+    ///      move the forwarder's value; adding them would cost immutables for no reachable risk.
+    ///      Venues registered on OTHER strategies are likewise not visible here — this set is
+    ///      per-strategy, which is correct, because a forwarder is per-strategy too.
+    function _isProtectedAddress(address account) internal view override returns (bool) {
+        return account == POOL || account == address(WSTETH) || account == STETH || account == WITHDRAWAL_QUEUE
+            || account == address(this) || _getStorage().venueProtected[account];
+    }
+
+    /// @inheritdoc RewardClaimable
+    /// @dev wstETH and stETH cover the raw-asset window between requestExitByWsteth and
+    ///      burnWsteth, when the position sits at the forwarder and `wstethOf` reads zero. stv
+    ///      (the pool token) covers the deposited-but-not-yet-supplied leg.
+    function _protectedTokens() internal view override returns (address[] memory tokens) {
+        tokens = new address[](3);
+        tokens[0] = address(WSTETH);
+        tokens[1] = POOL;
+        tokens[2] = STETH;
     }
 
     // ================================================================================
